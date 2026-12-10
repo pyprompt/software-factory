@@ -8,5 +8,5 @@ dependencies = []
 
 [tool.pyprompt]
 requires-version = ">=2.5.0"
-color = "teal"
-icon = "shippingbox"
+color = "#F59E0B"
+icon = "hammer.fill"
