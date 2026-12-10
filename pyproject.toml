@@ -1,0 +1,12 @@
+[project]
+name = "software-factory"
+version = "0.1.0"
+description = ""
+readme = "README.md"
+requires-python = ">=3.15"
+dependencies = []
+
+[tool.pyprompt]
+requires-version = ">=2.5.0"
+color = "teal"
+icon = "shippingbox"
