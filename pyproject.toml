@@ -1,7 +1,7 @@
 [project]
 name = "software-factory"
 version = "0.1.0"
-description = ""
+description = "A framework for orchestrating AI agents through customizable software production pipelines."
 readme = "README.md"
 requires-python = ">=3.15"
 dependencies = []
