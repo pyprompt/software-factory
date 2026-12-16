@@ -75,7 +75,7 @@ class PlanningSession:
 
     async def _respond(self, agent: Agent, prompt: str) -> None:
         try:
-            reply = asyncio.create_task(agent.respond(prompt))
+            reply = asyncio.ensure_future(agent.respond(prompt))
             try:
                 # PyPrompt allocates the ID only when the first message is saved.
                 if not self.record().assistant_id:
