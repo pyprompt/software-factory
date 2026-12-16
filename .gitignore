@@ -3,3 +3,5 @@ __pycache__/
 .venv/
 /factory.sqlite3
 /factory.sqlite3-*
+/factory.sqlite
+/factory.sqlite-*

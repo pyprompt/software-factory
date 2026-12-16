@@ -1,9 +1,12 @@
+import asyncio
 import sqlite3
+import weakref
 from collections.abc import Callable
-from pathlib import Path
 
-from pyprompt.notebook import alert
-from views import Button, MarkdownEditor, ScrollView, View, VStack, Window
+from views import (
+    Button, Font, HStack, Image, Markdown, MarkdownEditor, ScrollView,
+    Text, TextField, View, VStack, Window, alert,
+)
 
 # PyPrompt's direct-file runner needs the parent package loaded before this submodule.
 import software_factory
@@ -11,8 +14,132 @@ from software_factory.task_store import TaskRecord, TaskStore
 from software_factory.views.production_card import Step, Task, add_production_card_button
 
 
-DATABASE_PATH = Path(__file__).resolve().parents[2] / "factory.sqlite3"
-STEP_ICONS = {"Idea": "lightbulb", "Plan": "list.bullet"}
+from software_factory.planning import PlanningSession
+
+
+async def _poll(callback: weakref.ReferenceType[Callable[[], None]]) -> None:
+    # The mounted view owns the callback, not this background task.
+    while (refresh := callback()) is not None:
+        try:
+            refresh()
+        except sqlite3.OperationalError as error:
+            if 'locked' not in str(error):
+                alert(error)
+                return
+        del refresh
+        await asyncio.sleep(0.5)
+
+
+def _live(view: View, refresh: Callable[[], None]) -> View:
+    task: asyncio.Task[None] | None = None
+
+    async def appear() -> None:
+        nonlocal task
+        if task is None or task.done():
+            task = asyncio.create_task(_poll(weakref.ref(refresh)))
+
+    return view.on_appear(appear)
+
+
+_STATUS = {
+    'idle': 'Idea', 'planning': 'Planning…', 'waiting_for_input': 'Your reply is needed',
+    'ready': 'Ready for review', 'accepted': 'Accepted', 'failed': 'Planning failed',
+}
+
+
+async def _conversation(session: PlanningSession) -> None:
+    try:
+        await session.open()
+    except Exception as error:
+        alert(error)
+        return
+    agent = session.agent
+    if not agent:
+        alert(ValueError('The conversation is starting. Try again shortly.'))
+        return
+
+    messages = VStack(alignment='leading', spacing=16)
+    status = Text('')
+    field = TextField('Reply, ask a question or request a change')
+    controls = HStack()
+    previous: tuple[str, bool] | None = None
+    count = 0
+
+    def refresh() -> None:
+        nonlocal previous, count
+        record = session.record()
+        state = record.status, session.busy
+        if state != previous:
+            previous = state
+            status.text = _STATUS[record.status]
+            controls.content.clear()
+            if session.busy:
+                status.text = 'Assistant is working…'
+                if session.turn and record.status == 'planning':
+                    controls.content.append(Button('Cancel', action=cancel))
+            elif record.status in ('failed', 'idle'):
+                controls.content.append(Button('Retry', action=retry))
+            else:
+                controls.content.append(field)
+                controls.content.append(Button(Image.system('arrow.up.circle.fill'), action=send))
+        # Show newest first so the latest question stays visible without scrolling.
+        history = agent.messages
+        for entry in history[count:]:
+            if entry.role not in ('prompt', 'response') or entry.sender or not entry.text:
+                continue
+            mine = entry.role == 'prompt'
+            body = entry.text.removeprefix(f'/planning {session.plan_id} ') if mine else entry.text
+            messages.content.insert(0, VStack(
+                Text('You' if mine else 'Planner').font(Font.CAPTION).bold().foreground('secondary'),
+                Markdown(body), alignment='leading', spacing=4,
+            ))
+        count = len(history)
+
+    async def send() -> None:
+        if not field.text.strip():
+            return
+        try:
+            session.send(field.text)
+            field.text = ''
+            refresh()
+        except (ValueError, sqlite3.Error) as error:
+            alert(error)
+
+    async def retry() -> None:
+        try:
+            await session.open()
+            refresh()
+        except Exception as error:
+            alert(error)
+
+    def cancel() -> None:
+        if session.turn:
+            session.turn.cancel()
+
+    field.on_submit = send
+    refresh()
+    chat = VStack(ScrollView(messages), status.font(Font.CAPTION), controls).padding()
+    Window(_live(chat, refresh), title='Planning', sheet=True).show()
+
+
+def _review(session: PlanningSession) -> None:
+    document = Markdown('')
+    status = Text('')
+
+    def refresh() -> None:
+        record = session.record()
+        if document.text != (record.plan or ''):
+            document.text = record.plan or ''
+        status.text = _STATUS[record.status]
+
+    async def discuss() -> None:
+        await _conversation(session)
+
+    refresh()
+    viewer = ScrollView(VStack(status.font(Font.CAPTION).foreground('secondary'), document,
+                               alignment='leading').padding())
+    chat = Button(Image.system('bubble.left.and.bubble.right'), action=discuss)
+    Window(_live(viewer, refresh).toolbar(chat), title='Plan', sheet=True).show()
 
 
 def _idea_title(markdown: str) -> str:
@@ -43,41 +170,84 @@ def _show_idea_editor(title: str, markdown: str, on_save: Callable[[str], None])
 
 
 def build_factory_view(store: TaskStore) -> View:
-    def task_view(record: TaskRecord) -> Task:
-        markdown = record.idea_markdown
+    sessions: dict[int, PlanningSession] = {}
+    records: list[TaskRecord] = []
+    watcher = sqlite3.connect(store.path, check_same_thread=False, timeout=0.2)
+    version = -1
 
-        def save_edit(updated_markdown: str) -> None:
-            nonlocal markdown
-            store.update_idea(record.id, updated_markdown)
-            markdown = updated_markdown
-            card.title_text.text = _idea_title(markdown)
+    def task_view(record: TaskRecord) -> Task:
+        session = sessions.setdefault(record.plan_id, PlanningSession(store, record.plan_id))
+        state = record.status
+
+        def save_edit(markdown: str) -> None:
+            store.update_idea(record.id, markdown)
+            refresh()
 
         def edit_idea() -> None:
-            _show_idea_editor("Edit idea", markdown, save_edit)
+            _show_idea_editor('Edit idea', record.idea_markdown, save_edit)
 
-        card = Task(
-            _idea_title(markdown),
-            [
-                Step(name, STEP_ICONS.get(name, "circle"), action=edit_idea if name == "Idea" else None)
-                for name in record.steps
-            ],
-        )
-        return card
+        async def plan() -> None:
+            await _conversation(session)
+
+        def review() -> None:
+            _review(session)
+
+        def accept() -> None:
+            try:
+                store.accept(record)
+                refresh()
+            except (ValueError, sqlite3.Error) as error:
+                alert(error)
+
+        icon = {'waiting_for_input': 'questionmark.bubble.fill',
+                'failed': 'exclamationmark'}.get(state, 'brain.head.profile')
+        footer = None
+        if state in ('waiting_for_input', 'failed'):
+            hint = 'Reply in Planning' if state == 'waiting_for_input' else 'Planning failed · Tap to retry'
+            footer = Button(
+                Text(hint).font(Font.CAPTION).bold().foreground('#F59E0B'), action=plan,
+            ).button_style('plain')
+        return Task(_idea_title(record.idea_markdown), [
+            Step('Idea', 'lightbulb', state == 'idle', edit_idea),
+            Step('Planning', icon, state in ('planning', 'waiting_for_input', 'failed'),
+                 plan if record.idea_markdown.strip() else None, working=state == 'planning'),
+            Step('Plan', 'list.bullet', state == 'ready', review if record.plan else None),
+            Step('Accept', 'checkmark', state == 'accepted', accept if state == 'ready' else None),
+        ], footer)
+
+    def refresh() -> None:
+        nonlocal version, records
+        current = watcher.execute('PRAGMA data_version').fetchone()[0]
+        if version == current:
+            return
+        updated = store.load_tasks()
+        for index, record in enumerate(updated):
+            if index >= len(records):
+                rows.content.insert(index, task_view(record))
+            elif records[index] != record:
+                rows.content[index] = task_view(record)
+        for index in range(len(records) - 1, len(updated) - 1, -1):
+            del rows.content[index]
+        records, version = updated, current
 
     def add_idea() -> None:
         def save_new(markdown: str) -> None:
-            task = store.add_idea(markdown)
-            rows.content.insert(len(rows.content) - 1, task_view(task))
+            store.add_idea(markdown)
+            refresh()
 
-        _show_idea_editor("New idea", "", save_new)
+        _show_idea_editor('New idea', '', save_new)
 
-    rows = VStack(
-        *[task_view(task) for task in store.load_tasks()],
-        add_production_card_button(add_idea),
-        alignment="leading",
-        spacing=12,
-    )
-    return ScrollView(rows.padding(16))
+    async def restore() -> None:
+        for record in records:
+            if record.status == 'planning':
+                try:
+                    await sessions[record.plan_id].open(restore=True)
+                except Exception as error:
+                    alert(error)
+
+    rows = VStack(add_production_card_button(add_idea), alignment='leading', spacing=12)
+    refresh()
+    return _live(ScrollView(rows.padding(16)), refresh).on_appear(restore)
 
 
-content = build_factory_view(TaskStore(DATABASE_PATH))
+content = build_factory_view(TaskStore())

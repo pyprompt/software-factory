@@ -2,7 +2,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from math import inf
 
-from views import Button, Circle, Font, HStack, Image, Rectangle, Text, View, VStack, ZStack
+from views import Button, Circle, Font, HStack, Image, Progress, Rectangle, Text, View, VStack, ZStack
 
 
 @dataclass(frozen=True)
@@ -10,13 +10,14 @@ class Step:
     label: str
     sf_symbol: str
     highlighted: bool = False
-    action: Callable[[], None] | None = None
+    action: Callable[[], object] | None = None
+    working: bool = False
 
 
 class Task(View):
     """A production card with a title and an ordered row of steps."""
 
-    def __init__(self, title: str, steps: Sequence[Step] = ()) -> None:
+    def __init__(self, title: str, steps: Sequence[Step] = (), footer: View | None = None) -> None:
         super().__init__()
         self._steps = tuple(steps)
         self._active_step: int | None = next(
@@ -36,9 +37,10 @@ class Task(View):
                     .bold()
                     .foreground("#FFFFFF")
                     .align("leading"),
-                *(self._row.size(max_width=64 * len(self._steps)),) if self._steps else (),
+                self._row.size(max_width=inf),
+                *((footer,) if footer is not None else ()),
                 alignment="center",
-                spacing=16,
+                spacing=12,
             )
         )
 
@@ -124,10 +126,13 @@ def _step_view(
                 _connector(visible=not last, highlighted=highlight_next),
                 spacing=0,
             ),
-            Circle(_PROGRESS_COLOR if highlighted else "#292929").size(width=28, height=28),
+            Circle(_PROGRESS_COLOR if highlighted and not highlight_next else '#292929',
+                   stroke=_PROGRESS_COLOR if highlight_next else None, line_width=1.5)
+                .size(width=34, height=34),
+            Progress().tint('#1C1C1C') if step.working else
             Image.system(step.sf_symbol)
-                .font(Font.FOOTNOTE)
-                .foreground("#1C1C1C" if highlighted else "#F3F3F3"),
+                .font(Font.BODY)
+                .foreground(_PROGRESS_COLOR if highlight_next else '#1C1C1C' if highlighted else '#F3F3F3'),
         ),
         label.foreground(_PROGRESS_COLOR if highlighted else "#B8B8B8"),
         spacing=7,
