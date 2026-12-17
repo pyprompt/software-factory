@@ -17,7 +17,8 @@ class Step:
 class Task(View):
     """A production card with a title and an ordered row of steps."""
 
-    def __init__(self, title: str, steps: Sequence[Step] = (), footer: View | None = None) -> None:
+    def __init__(self, title: str, steps: Sequence[Step] = (), footer: View | None = None,
+                 *, on_delete: Callable[[], None] | None = None) -> None:
         super().__init__()
         self._steps = tuple(steps)
         self._active_step: int | None = next(
@@ -30,19 +31,29 @@ class Task(View):
             spacing=0,
         )
         self.title_text = Text(title)
-        self._card = _card_shell(
-            VStack(
-                self.title_text
-                    .font(Font.TITLE2)
-                    .bold()
-                    .foreground("#FFFFFF")
-                    .align("leading"),
-                self._row.size(max_width=inf),
-                *((footer,) if footer is not None else ()),
-                alignment="center",
-                spacing=12,
-            )
-        )
+        header = HStack(self.title_text.font(Font.TITLE2).bold().foreground('#FFFFFF').align('leading'))
+        details = VStack(self._row.size(max_width=inf), spacing=12)
+        if footer is not None:
+            details.content.append(footer)
+        body = VStack(header, details, spacing=12)
+        if on_delete is not None:
+            def cancel() -> None:
+                body.content[1] = details
+
+            def confirm() -> None:
+                body.content[1] = VStack(
+                    Text('Permanently delete this card, idea and plan?')
+                        .font(Font.SUBHEADLINE).foreground('#FFFFFF'),
+                    HStack(Button('Cancel', action=cancel, role='cancel'),
+                           Button('Delete', action=on_delete, role='destructive'), spacing=16),
+                    spacing=10,
+                )
+
+            header.content.append(Button(
+                Image.system('trash').foreground('#B8B8B8').size(width=40, height=40),
+                action=confirm,
+            ).button_style('plain'))
+        self._card = _card_shell(body)
 
     @property
     def active_step(self) -> int | None:

@@ -192,6 +192,16 @@ def build_factory_view(store: TaskStore) -> View:
         def review() -> None:
             _review(session)
 
+        def delete() -> None:
+            try:
+                if session.busy:
+                    raise ValueError('Cancel planning or wait for the assistant to finish before deleting this card.')
+                store.delete_task(record)
+                sessions.pop(record.plan_id, None)
+                refresh()
+            except (ValueError, sqlite3.Error) as error:
+                alert(error)
+
         def accept() -> None:
             try:
                 store.accept(record)
@@ -213,7 +223,7 @@ def build_factory_view(store: TaskStore) -> View:
                  plan if record.idea_markdown.strip() else None, working=state == 'planning'),
             Step('Plan', 'list.bullet', state == 'ready', review if record.plan else None),
             Step('Accept', 'checkmark', state == 'accepted', accept if state == 'ready' else None),
-        ], footer)
+        ], footer, on_delete=delete)
 
     def refresh() -> None:
         nonlocal version, records

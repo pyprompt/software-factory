@@ -29,6 +29,10 @@ class TaskStore:
         with closing(self._connect()) as db, db:
             db.executescript('''
                 BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS deleted_plan_counter (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    last_id INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS plans (
                     id INTEGER PRIMARY KEY,
                     idea TEXT NOT NULL DEFAULT '',
@@ -86,11 +90,31 @@ class TaskStore:
                 raise ValueError('Plan not found.')
             return TaskRecord(*row)
 
+    def delete_task(self, record: TaskRecord) -> None:
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            current = db.execute('''SELECT p.status FROM tasks t JOIN plans p ON t.plan_id=p.id
+                WHERE t.id=? AND p.id=?''', (record.id, record.plan_id)).fetchone()
+            if not current or current[0] != record.status:
+                raise ValueError('This card has changed. Please try again.')
+            if current[0] == 'planning':
+                raise ValueError('Cancel planning or wait for it to finish before deleting this card.')
+            db.execute('''INSERT INTO deleted_plan_counter VALUES (1, ?)
+                ON CONFLICT(singleton) DO UPDATE SET last_id=max(last_id, excluded.last_id)''',
+                (record.plan_id,))
+            db.execute('DELETE FROM task_steps WHERE task_id=?', (record.id,))
+            db.execute('DELETE FROM tasks WHERE id=?', (record.id,))
+            db.execute('DELETE FROM plans WHERE id=?', (record.plan_id,))
+
     def add_idea(self, markdown: str) -> TaskRecord:
         if not markdown.strip():
             raise ValueError('An idea cannot be blank.')
         with closing(self._connect()) as db, db:
-            pid = db.execute('INSERT INTO plans(idea) VALUES (?)', (markdown,)).lastrowid
+            # Saved assistant conversations can still reference deleted plan IDs.
+            pid = db.execute('''INSERT INTO plans(id, idea)
+                SELECT coalesce(max(id), 0)+1, ? FROM (
+                    SELECT max(id) AS id FROM plans UNION ALL SELECT last_id FROM deleted_plan_counter
+                )''', (markdown,)).lastrowid
             tid = db.execute('INSERT INTO tasks(plan_id) VALUES (?)', (pid,)).lastrowid
             if pid is None or tid is None:
                 raise sqlite3.DatabaseError('Could not create task.')
