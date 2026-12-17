@@ -8,13 +8,13 @@ from views import (
     Text, TextField, View, VStack, Window, alert,
 )
 
-# PyPrompt's direct-file runner needs the parent package loaded before this submodule.
+# PyPrompt's direct-file runner needs the parent package loaded before these submodules.
 import software_factory
-from software_factory.task_store import TaskRecord, TaskStore
-from software_factory.views.production_card import Step, Task, add_production_card_button
-
-
+from software_factory.developing import DevelopmentSession
+from software_factory.development_ui import development_card
 from software_factory.planning import PlanningSession
+from software_factory.task_store import DevelopmentRecord, TaskRecord, TaskStore
+from software_factory.views.production_card import Step, Task, add_production_card_button
 
 
 async def _poll(callback: weakref.ReferenceType[Callable[[], None]]) -> None:
@@ -171,9 +171,11 @@ def _show_idea_editor(title: str, markdown: str, on_save: Callable[[str], None])
 
 def build_factory_view(store: TaskStore) -> View:
     sessions: dict[int, PlanningSession] = {}
-    records: list[TaskRecord] = []
+    build_sessions: dict[int, DevelopmentSession] = {}
+    records: list[tuple[TaskRecord, DevelopmentRecord | None]] = []
     watcher = sqlite3.connect(store.path, check_same_thread=False, timeout=0.2)
     version = -1
+    builds_restored = False
 
     def task_view(record: TaskRecord) -> Task:
         session = sessions.setdefault(record.plan_id, PlanningSession(store, record.plan_id))
@@ -225,19 +227,32 @@ def build_factory_view(store: TaskStore) -> View:
             Step('Accept', 'checkmark', state == 'accepted', accept if state == 'ready' else None),
         ], footer, on_delete=delete)
 
+    def row_view(record: TaskRecord, build: DevelopmentRecord | None) -> View:
+        idea = task_view(record)
+        if build is None:
+            return idea
+        if build.id not in build_sessions:
+            build_sessions[build.id] = DevelopmentSession(store, build.id)
+        development = development_card(build, build_sessions[build.id], _live)
+        return VStack(idea, development.padding(12, edges='leading'), alignment='leading', spacing=8)
+
     def refresh() -> None:
         nonlocal version, records
         current = watcher.execute('PRAGMA data_version').fetchone()[0]
         if version == current:
             return
-        updated = store.load_tasks()
-        for index, record in enumerate(updated):
+        builds = {record.plan_id: record for record in store.load_developments()}
+        updated = [(record, builds.get(record.plan_id)) for record in store.load_tasks()]
+        for index, pair in enumerate(updated):
             if index >= len(records):
-                rows.content.insert(index, task_view(record))
-            elif records[index] != record:
-                rows.content[index] = task_view(record)
+                rows.content.insert(index, row_view(*pair))
+            elif records[index] != pair:
+                rows.content[index] = row_view(*pair)
         for index in range(len(records) - 1, len(updated) - 1, -1):
             del rows.content[index]
+        removed = build_sessions.keys() - {build.id for _, build in updated if build is not None}
+        for build_id in removed:
+            build_sessions.pop(build_id)
         records, version = updated, current
 
     def add_idea() -> None:
@@ -248,7 +263,17 @@ def build_factory_view(store: TaskStore) -> View:
         _show_idea_editor('New idea', '', save_new)
 
     async def restore() -> None:
-        for record in records:
+        nonlocal builds_restored
+        snapshot = records
+        if not builds_restored:
+            builds_restored = True
+            for _, build in snapshot:
+                if build and build.status in ('building', 'committing'):
+                    try:
+                        await build_sessions[build.id].restore()
+                    except Exception as error:
+                        alert(error)
+        for record, _ in snapshot:
             if record.status == 'planning':
                 try:
                     await sessions[record.plan_id].open(restore=True)

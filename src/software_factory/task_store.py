@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
@@ -17,6 +18,41 @@ class TaskRecord:
     assistant_id: str | None = None
     status: str = 'idle'
     steps: tuple[str, ...] = DEFAULT_STEPS
+
+
+@dataclass(frozen=True)
+class DevelopmentRecord:
+    id: int
+    plan_id: int
+    accepted_plan: str
+    assistant_id: str | None = None
+    status: str = 'ready'
+    attempt: int = 0
+    report: str | None = None
+    error: str | None = None
+    branch: str | None = None
+    baseline: str | None = None
+    reviewed_tree: str | None = None
+    review_revision: int = 0
+    operation_id: str | None = None
+    commit_id: str | None = None
+    owns_checkout: bool = False
+    review_diff: str | None = None
+    review_files: tuple[str, ...] = ()
+
+
+_BUILD_FIELDS = '''id, plan_id, accepted_plan, assistant_id, status, attempt, report,
+    error, branch, baseline, reviewed_tree, review_revision, operation_id, commit_id,
+    checkout_slot IS NOT NULL, review_diff, review_files'''
+
+
+def _build_record(row: tuple) -> DevelopmentRecord:
+    return DevelopmentRecord(
+        id=row[0], plan_id=row[1], accepted_plan=row[2], assistant_id=row[3],
+        status=row[4], attempt=row[5], report=row[6], error=row[7], branch=row[8], baseline=row[9],
+        reviewed_tree=row[10], review_revision=row[11], operation_id=row[12], commit_id=row[13],
+        owns_checkout=bool(row[14]), review_diff=row[15], review_files=tuple(json.loads(row[16])),
+    )
 
 
 class TaskStore:
@@ -51,6 +87,32 @@ class TaskStore:
                     name TEXT NOT NULL,
                     PRIMARY KEY (task_id, position)
                 );
+                CREATE TABLE IF NOT EXISTS developments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    plan_id INTEGER NOT NULL UNIQUE REFERENCES plans(id),
+                    accepted_plan TEXT NOT NULL,
+                    assistant_id TEXT,
+                    status TEXT NOT NULL DEFAULT 'ready' CHECK (status IN
+                        ('ready','building','review','failed','committing','committed')),
+                    attempt INTEGER NOT NULL DEFAULT 0,
+                    report TEXT,
+                    error TEXT,
+                    branch TEXT,
+                    baseline TEXT,
+                    reviewed_tree TEXT,
+                    review_revision INTEGER NOT NULL DEFAULT 0,
+                    operation_id TEXT,
+                    commit_id TEXT,
+                    checkout_slot INTEGER UNIQUE CHECK (checkout_slot IS NULL OR checkout_slot=1),
+                    review_diff TEXT,
+                    review_files TEXT NOT NULL DEFAULT '[]',
+                    CHECK (checkout_slot IS NULL OR (branch IS NOT NULL AND baseline IS NOT NULL)),
+                    CHECK (status NOT IN ('building','review','committing') OR checkout_slot IS NOT NULL),
+                    CHECK (status NOT IN ('ready','committed') OR checkout_slot IS NULL),
+                    CHECK (status NOT IN ('review','committing','committed') OR reviewed_tree IS NOT NULL),
+                    CHECK (status NOT IN ('committing','committed') OR operation_id IS NOT NULL),
+                    CHECK (status != 'committed' OR commit_id IS NOT NULL)
+                );
                 CREATE TRIGGER IF NOT EXISTS invalidate_acceptance
                 AFTER UPDATE OF plan ON plans
                 WHEN NEW.status = 'accepted' AND NEW.plan IS NOT OLD.plan
@@ -69,6 +131,12 @@ class TaskStore:
                                 SELECT id, ?, ? FROM tasks WHERE true
                                 ON CONFLICT(task_id, position) DO UPDATE SET name=excluded.name''',
                                enumerate(DEFAULT_STEPS))
+            # Use Python's whitespace semantics, as in accept(), when backfilling.
+            accepted = db.execute('''SELECT p.id, p.plan FROM plans p JOIN tasks t ON t.plan_id=p.id
+                WHERE p.status='accepted' AND p.plan IS NOT NULL AND NOT EXISTS
+                (SELECT 1 FROM developments d WHERE d.plan_id=p.id)''').fetchall()
+            db.executemany('INSERT INTO developments(plan_id, accepted_plan) VALUES (?, ?)',
+                           [(plan_id, plan) for plan_id, plan in accepted if plan.strip()])
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.path)
@@ -99,6 +167,10 @@ class TaskStore:
                 raise ValueError('This card has changed. Please try again.')
             if current[0] == 'planning':
                 raise ValueError('Cancel planning or wait for it to finish before deleting this card.')
+            if db.execute('''SELECT 1 FROM developments WHERE plan_id=?
+                AND (checkout_slot IS NOT NULL OR status='committing')''', (record.plan_id,)).fetchone():
+                raise ValueError('This build owns the checkout or needs commit recovery. Resolve it before deleting.')
+            db.execute('DELETE FROM developments WHERE plan_id=?', (record.plan_id,))
             db.execute('''INSERT INTO deleted_plan_counter VALUES (1, ?)
                 ON CONFLICT(singleton) DO UPDATE SET last_id=max(last_id, excluded.last_id)''',
                 (record.plan_id,))
@@ -167,5 +239,123 @@ class TaskStore:
     def accept(self, record: TaskRecord) -> None:
         if not record.plan or not record.plan.strip():
             raise ValueError('There is no plan to accept.')
-        self._change("""UPDATE plans SET status='accepted'
-            WHERE id=? AND status='ready' AND plan=?""", (record.plan_id, record.plan))
+        with closing(self._connect()) as db, db:
+            if db.execute('''UPDATE plans SET status='accepted'
+                WHERE id=? AND status='ready' AND plan=?''', (record.plan_id, record.plan)).rowcount != 1:
+                raise ValueError('This plan changed or is busy. Please refresh and try again.')
+            snapshot = db.execute('SELECT accepted_plan FROM developments WHERE plan_id=?',
+                                  (record.plan_id,)).fetchone()
+            if snapshot is None:
+                db.execute('INSERT INTO developments(plan_id, accepted_plan) VALUES (?, ?)',
+                           (record.plan_id, record.plan))
+            elif snapshot[0] != record.plan:
+                raise ValueError('This idea already has an accepted build plan. Use a new idea for the revised plan.')
+
+    def load_developments(self) -> list[DevelopmentRecord]:
+        with closing(self._connect()) as db:
+            return [_build_record(row) for row in db.execute(f'SELECT {_BUILD_FIELDS} FROM developments ORDER BY id')]
+
+    @staticmethod
+    def _get_build(db: sqlite3.Connection, build_id: int) -> DevelopmentRecord:
+        row = db.execute(f'SELECT {_BUILD_FIELDS} FROM developments WHERE id=?', (build_id,)).fetchone()
+        if row is None:
+            raise ValueError('Build not found.')
+        return _build_record(row)
+
+    def get_build(self, build_id: int) -> DevelopmentRecord:
+        with closing(self._connect()) as db:
+            return self._get_build(db, build_id)
+
+    def _build_change(self, record: DevelopmentRecord, changes: str, values: tuple[object, ...],
+                      *, condition: str = '1', extra: tuple[object, ...] = (),
+                      message: str = 'This build changed or is busy. Please refresh and try again.') -> DevelopmentRecord:
+        with closing(self._connect()) as db, db:
+            changed = db.execute(f'''UPDATE developments SET {changes}
+                WHERE id=? AND status=? AND attempt=? AND review_revision=? AND operation_id IS ?
+                AND checkout_slot IS ? AND ({condition})''',
+                (*values, record.id, record.status, record.attempt, record.review_revision,
+                 record.operation_id, 1 if record.owns_checkout else None, *extra)).rowcount
+            if changed != 1:
+                raise ValueError(message)
+            return self._get_build(db, record.id)
+
+    def claim_build(self, record: DevelopmentRecord, branch: str, baseline: str) -> DevelopmentRecord:
+        """Reserve a Git checkout and claim exactly one new development attempt."""
+        if not branch or not baseline or record.status not in ('ready', 'failed', 'review'):
+            raise ValueError('Cannot start a build now.')
+        return self._build_change(record, '''status='building', checkout_slot=1, branch=?, baseline=?,
+            attempt=attempt+1, report=NULL, error=NULL, reviewed_tree=NULL,
+            review_diff=NULL, review_files='[]', operation_id=NULL''', (branch, baseline),
+            condition='''(checkout_slot IS NULL OR (branch=? AND baseline=?)) AND NOT EXISTS
+                (SELECT 1 FROM developments WHERE checkout_slot=1 AND id!=?)''',
+            extra=(branch, baseline, record.id),
+            message='The build changed, its checkout moved, or another build owns the checkout.')
+
+    def attach_build(self, record: DevelopmentRecord, conversation_id: str) -> DevelopmentRecord:
+        if record.status != 'building' or not conversation_id.strip():
+            raise ValueError('Cannot attach this development conversation.')
+        return self._build_change(record, 'assistant_id=?', (conversation_id,),
+                                  condition='assistant_id IS NULL OR assistant_id=?', extra=(conversation_id,))
+
+    def report_build(self, build_id: int, attempt: int, markdown: str) -> DevelopmentRecord:
+        """Store the first report from the currently active attempt; Git review happens separately."""
+        if not markdown.strip():
+            raise ValueError('A development report cannot be blank.')
+        with closing(self._connect()) as db, db:
+            changed = db.execute('''UPDATE developments SET report=?
+                WHERE id=? AND attempt=? AND status='building' AND report IS NULL''',
+                (markdown, build_id, attempt)).rowcount
+            if changed != 1:
+                raise ValueError('This attempt is no longer active or already has a report.')
+            return self._get_build(db, build_id)
+
+    def fail_build(self, record: DevelopmentRecord, error: str) -> DevelopmentRecord:
+        if record.status != 'building':
+            raise ValueError('Only an active build can fail.')
+        return self._build_change(record, "status='failed', error=?", (error,))
+
+    def review_build(self, record: DevelopmentRecord, tree: str, diff: str,
+                     files: tuple[str, ...]) -> DevelopmentRecord:
+        if record.status != 'building' or not tree or not files:
+            raise ValueError('There are no reviewable changes for this attempt.')
+        return self._build_change(record, '''status='review', reviewed_tree=?, review_revision=review_revision+1,
+            review_diff=?, review_files=?, error=NULL''', (tree, diff, json.dumps(files)),
+            condition='report IS NOT NULL')
+
+    def claim_approval(self, record: DevelopmentRecord, operation_id: str) -> DevelopmentRecord:
+        """Persist the operation before any write to the real Git index."""
+        if record.status != 'review' or not record.reviewed_tree or not operation_id.strip():
+            raise ValueError('There is no review to approve.')
+        return self._build_change(record, "status='committing', operation_id=?, error=NULL", (operation_id,),
+                                  condition='reviewed_tree=? AND branch IS ? AND baseline IS ?',
+                                  extra=(record.reviewed_tree, record.branch, record.baseline))
+
+    def reject_approval(self, record: DevelopmentRecord, error: str,
+                        *, stale: bool = False) -> DevelopmentRecord:
+        """Handle a known non-commit. An uncertain outcome must use block_approval instead."""
+        if record.status != 'committing':
+            raise ValueError('There is no approval to reject.')
+        if stale:
+            return self._build_change(record, '''status='failed', error=?, operation_id=NULL,
+                reviewed_tree=NULL, review_diff=NULL, review_files='[]' ''', (error,))
+        return self._build_change(record, '''status='review', error=?, operation_id=NULL,
+            review_revision=review_revision+1''', (error,))
+
+    def block_approval(self, record: DevelopmentRecord, error: str) -> DevelopmentRecord:
+        if record.status != 'committing':
+            raise ValueError('There is no approval to recover.')
+        return self._build_change(record, 'error=?', (error,))
+
+    def finish_approval(self, record: DevelopmentRecord, commit_id: str) -> DevelopmentRecord:
+        """Release the reservation only after the caller has verified the commit."""
+        if record.status != 'committing' or not commit_id.strip():
+            raise ValueError('There is no approved commit to finish.')
+        return self._build_change(record, "status='committed', commit_id=?, checkout_slot=NULL, error=NULL", (commit_id,))
+
+    def abandon_build(self, record: DevelopmentRecord) -> DevelopmentRecord:
+        """Release a failed or reviewed build after the caller verifies the clean original checkout."""
+        if record.status not in ('failed', 'review') or not record.owns_checkout:
+            raise ValueError('Cannot release this checkout while work or commit recovery is active.')
+        return self._build_change(record, '''status='ready', checkout_slot=NULL, branch=NULL,
+            baseline=NULL, report=NULL, error=NULL, reviewed_tree=NULL,
+            review_diff=NULL, review_files='[]', operation_id=NULL''', ())
