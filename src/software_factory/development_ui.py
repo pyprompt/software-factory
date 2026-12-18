@@ -30,54 +30,11 @@ def _status(record: DevelopmentRecord) -> str:
     }.get(record.status, record.status)
 
 
-async def _conversation(session: DevelopmentSession, live: _Live) -> None:
+async def _conversation(session: DevelopmentSession) -> None:
     try:
-        await session.open()  # Read existing messages; opening never starts another build turn.
+        await session.show()
     except Exception as error:
         alert(error)
-        return
-
-    status = Text('')
-    messages = VStack(alignment='leading', spacing=16)
-    empty = Text('The conversation has not been saved yet.').foreground('secondary')
-    messages.content.append(empty)
-    previous_agent = None
-    count = 0
-    has_messages = False
-
-    def refresh() -> None:
-        nonlocal previous_agent, count, has_messages
-        try:
-            record = session.record()
-        except ValueError as error:
-            status.text = str(error)
-            return
-        status.text = _status(record)
-        agent = session.agent
-        if agent is None:
-            return
-        history = agent.messages
-        if agent is not previous_agent or len(history) < count:
-            previous_agent, count, has_messages = agent, 0, False
-            messages.content.clear()
-            messages.content.append(empty)
-        for entry in history[count:]:
-            if entry.role not in ('prompt', 'response') or entry.sender or not entry.text:
-                continue
-            if not has_messages:
-                messages.content.clear()
-                has_messages = True
-            mine = entry.role == 'prompt'
-            body = ('Start Build' if mine and entry.text == f'/developing {record.id}' else entry.text)
-            messages.content.insert(0, VStack(
-                Text('You' if mine else 'Builder').font(Font.CAPTION).bold().foreground('secondary'),
-                Markdown(body), alignment='leading', spacing=4,
-            ))
-        count = len(history)
-
-    refresh()
-    chat = VStack(ScrollView(messages), status.font(Font.CAPTION)).padding()
-    Window(live(chat, refresh), title='Development Conversation', sheet=True).show()
 
 
 def _build_sheet(session: DevelopmentSession, record: DevelopmentRecord, live: _Live) -> None:
@@ -141,7 +98,7 @@ def _build_sheet(session: DevelopmentSession, record: DevelopmentRecord, live: _
         await perform(session.restore, 'Checking the outcome of the previous attempt…', close=False)
 
     async def show_chat() -> None:
-        await _conversation(session, live)
+        await _conversation(session)
 
     def set_mode(value: str) -> None:
         nonlocal mode
@@ -229,7 +186,7 @@ def development_card(record: DevelopmentRecord, session: DevelopmentSession, liv
         Window(viewer, title='Accepted Plan', sheet=True).show()
 
     async def conversation() -> None:
-        await _conversation(session, live)
+        await _conversation(session)
 
     state = record.status
     ready = state == 'ready'

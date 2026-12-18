@@ -45,7 +45,8 @@ class DevelopmentSessionTests(unittest.IsolatedAsyncioTestCase):
         self.session = developing.DevelopmentSession(self.store, self.build.id)
         self.fake = FakeBuilder(self.store, self.build.id)
         self.new_calls = 0
-        self.open_calls: list[str] = []
+        self.agent_calls: list[str] = []
+        self.show_calls: list[str] = []
         self.capture_calls = 0
         self.commit_calls = 0
         self.recover_calls = 0
@@ -56,9 +57,12 @@ class DevelopmentSessionTests(unittest.IsolatedAsyncioTestCase):
             self.new_calls += 1
             return self.fake
 
-        async def open_saved(saved_id: str) -> FakeBuilder:
-            self.open_calls.append(saved_id)
+        async def saved_agent(saved_id: str) -> FakeBuilder:
+            self.agent_calls.append(saved_id)
             return self.fake
+
+        async def show_saved(saved_id: str) -> None:
+            self.show_calls.append(saved_id)
 
         def capture(*_args: object) -> Candidate:
             self.capture_calls += 1
@@ -81,7 +85,8 @@ class DevelopmentSessionTests(unittest.IsolatedAsyncioTestCase):
             setattr(module, name, replacement)
 
         replace(developing.assistant, 'new', new)
-        replace(developing.assistant, 'open', open_saved)
+        replace(developing.assistant, 'agent', saved_agent)
+        replace(developing.assistant, 'show', show_saved)
         replace(developing.git, 'preflight', lambda _root: Baseline('refs/heads/main', 'a'))
         replace(developing.git, 'ensure_baseline', lambda *_args: None)
         replace(developing.git, 'capture', capture)
@@ -113,9 +118,12 @@ class DevelopmentSessionTests(unittest.IsolatedAsyncioTestCase):
             await other.start(self.build)
         await self.finish()
         await other.open()
+        self.assertEqual(self.show_calls, [])
+        await other.show()
         self.assertEqual(self.fake.prompts, [f'/developing {self.build.id}'])
         self.assertEqual(self.session.record().status, 'review')
-        self.assertEqual(self.open_calls, ['development-conversation'])
+        self.assertEqual(self.agent_calls, ['development-conversation'])
+        self.assertEqual(self.show_calls, ['development-conversation'])
         self.assertEqual(self.commit_calls, 0)
 
     async def test_revision_and_explicit_approval(self) -> None:

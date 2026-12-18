@@ -70,13 +70,19 @@ class DevelopmentSession:
         return db
 
     async def open(self) -> None:
-        """Only attach to the saved conversation; never claim or dispatch work."""
+        """Only attach to the saved conversation; never show it or dispatch work."""
         async with self._opening:
             record = self.record()
             if record.assistant_id and (
                 self.agent is None or self.agent.conversation_id != record.assistant_id
             ):
-                self.agent = await assistant.open(record.assistant_id)
+                self.agent = await assistant.agent(record.assistant_id)
+
+    async def show(self) -> None:
+        conversation_id = self.record().assistant_id
+        if conversation_id is None:
+            raise ValueError('The development conversation has not been saved yet.')
+        await assistant.show(conversation_id)
 
     @staticmethod
     def _baseline(record: DevelopmentRecord) -> tuple[str, str]:

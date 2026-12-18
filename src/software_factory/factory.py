@@ -4,8 +4,8 @@ import weakref
 from collections.abc import Callable
 
 from views import (
-    Button, Font, HStack, Image, Markdown, MarkdownEditor, ScrollView,
-    Text, TextField, View, VStack, Window, alert,
+    Button, Font, Image, Markdown, MarkdownEditor, ScrollView,
+    Text, View, VStack, Window, alert,
 )
 
 # PyPrompt's direct-file runner needs the parent package loaded before these submodules.
@@ -49,77 +49,9 @@ _STATUS = {
 
 async def _conversation(session: PlanningSession) -> None:
     try:
-        await session.open()
+        await session.show()
     except Exception as error:
         alert(error)
-        return
-    agent = session.agent
-    if not agent:
-        alert(ValueError('The conversation is starting. Try again shortly.'))
-        return
-
-    messages = VStack(alignment='leading', spacing=16)
-    status = Text('')
-    field = TextField('Reply, ask a question or request a change')
-    controls = HStack()
-    previous: tuple[str, bool] | None = None
-    count = 0
-
-    def refresh() -> None:
-        nonlocal previous, count
-        record = session.record()
-        state = record.status, session.busy
-        if state != previous:
-            previous = state
-            status.text = _STATUS[record.status]
-            controls.content.clear()
-            if session.busy:
-                status.text = 'Assistant is working…'
-                if session.turn and record.status == 'planning':
-                    controls.content.append(Button('Cancel', action=cancel))
-            elif record.status in ('failed', 'idle'):
-                controls.content.append(Button('Retry', action=retry))
-            else:
-                controls.content.append(field)
-                controls.content.append(Button(Image.system('arrow.up.circle.fill'), action=send))
-        # Show newest first so the latest question stays visible without scrolling.
-        history = agent.messages
-        for entry in history[count:]:
-            if entry.role not in ('prompt', 'response') or entry.sender or not entry.text:
-                continue
-            mine = entry.role == 'prompt'
-            body = entry.text.removeprefix(f'/planning {session.plan_id} ') if mine else entry.text
-            messages.content.insert(0, VStack(
-                Text('You' if mine else 'Planner').font(Font.CAPTION).bold().foreground('secondary'),
-                Markdown(body), alignment='leading', spacing=4,
-            ))
-        count = len(history)
-
-    async def send() -> None:
-        if not field.text.strip():
-            return
-        try:
-            session.send(field.text)
-            field.text = ''
-            refresh()
-        except (ValueError, sqlite3.Error) as error:
-            alert(error)
-
-    async def retry() -> None:
-        try:
-            await session.open()
-            refresh()
-        except Exception as error:
-            alert(error)
-
-    def cancel() -> None:
-        if session.turn:
-            session.turn.cancel()
-
-    field.on_submit = send
-    refresh()
-    chat = VStack(ScrollView(messages), status.font(Font.CAPTION), controls).padding()
-    Window(_live(chat, refresh), title='Planning', sheet=True).show()
 
 
 def _review(session: PlanningSession) -> None:

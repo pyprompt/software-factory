@@ -32,7 +32,7 @@ class PlanningSession:
                 return
             if self.agent is None and record.assistant_id:
                 try:
-                    self.agent = await assistant.open(record.assistant_id)
+                    self.agent = await assistant.agent(record.assistant_id)
                 except (KeyError, ValueError):
                     self.store.missing_conversation(record)
                     raise ValueError('Conversation not found. Tap Planning to retry.') from None
@@ -50,15 +50,16 @@ class PlanningSession:
                     self.store.fail(self.plan_id)
                     raise
 
-    def send(self, message: str) -> None:
-        if self.busy or not self.agent:
-            raise ValueError('Wait for the assistant to finish.')
-        record = self.record()
-        if record.status == 'waiting_for_input':
-            self.store.claim(record)
-        elif record.status not in ('ready', 'accepted'):
-            raise ValueError('Tap Planning to resume this task.')
-        self.start(message)
+    async def show(self) -> None:
+        await self.open()
+        # A new conversation cannot be shown until PyPrompt saves its first prompt.
+        conversation_id = self.record().assistant_id
+        while conversation_id is None and self.turn is not None:
+            await asyncio.sleep(0.1)
+            conversation_id = self.record().assistant_id
+        if conversation_id is None:
+            raise ValueError('The planning conversation has not been saved yet.')
+        await assistant.show(conversation_id)
 
     def start(self, prompt: str) -> None:
         if self.agent is None:
