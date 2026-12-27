@@ -11,6 +11,7 @@ from agents import Agent
 import pyprompt.assistant as assistant
 
 import software_factory.development_git as git
+from software_factory.conversation_titles import idea_title
 from software_factory.task_store import DevelopmentRecord, TaskStore
 
 
@@ -51,6 +52,7 @@ class DevelopmentSession:
         self.task: asyncio.Task[None] | None = None
         self._opening = asyncio.Lock()
         self._presenting = False
+        self.approval_pending = False
 
     def record(self) -> DevelopmentRecord:
         return self.store.get_build(self.build_id)
@@ -73,14 +75,12 @@ class DevelopmentSession:
     async def open(self) -> None:
         """Only attach to the saved conversation; never show it or dispatch work."""
         async with self._opening:
-            record = self.record()
-            if record.assistant_id and (
-                self.agent is None or self.agent.conversation_id != record.assistant_id
-            ):
-                self.agent = await assistant.agent(record.assistant_id)
+            conversation_id = self.record().conversation_id
+            if conversation_id and (self.agent is None or self.agent.conversation_id != conversation_id):
+                self.agent = await assistant.agent(conversation_id)
 
     async def show(self) -> None:
-        conversation_id = self.record().assistant_id
+        conversation_id = self.record().conversation_id
         if conversation_id is None:
             raise ValueError('The development conversation has not been saved yet.')
         await assistant.show(conversation_id)
@@ -107,8 +107,8 @@ class DevelopmentSession:
             current = self.record()
             if current.attempt != attempt:
                 raise ValueError('The build attempt changed. Tap Building again to reopen it.')
-            if current.assistant_id:
-                await assistant.show(current.assistant_id)
+            if current.conversation_id:
+                await assistant.show(current.conversation_id)
                 return
             if current.status != 'building' or (task is not None and task.done()):
                 raise ValueError(current.error or 'The development conversation was not saved.')
@@ -157,23 +157,39 @@ class DevelopmentSession:
             else:
                 branch, head = self._baseline(record)
                 await _worker(lambda: git.ensure_baseline(self.root, branch, head))
-            await self.open()
-            if self.agent and self.agent.is_responding:
-                raise ValueError('Wait for the development assistant to finish.')
-            current = self.store.claim_build(record, branch, head)
+            if record.coordination == 'running':
+                raise ValueError(self._unknown_helper(record))
+            # Never reinterpret a standalone builder's conversation as the coordinator.
+            if record.coordination is None and record.assistant_id:
+                await self.open()
+                if self.agent and self.agent.is_responding:
+                    raise ValueError('Wait for the standalone builder to finish and try again.')
+            plan = self.store.get_plan(record.plan_id)
+            parent = None
+            route = record.coordinator_id or plan.assistant_id
+            if route:
+                try:
+                    parent = (self.agent if self.agent and self.agent.conversation_id == route
+                              else await assistant.agent(route))
+                except (KeyError, ValueError):
+                    if record.coordinator_id:
+                        raise ValueError('The linked coordinator conversation is unavailable. Reopen it and try again.') from None
+            if parent and parent.is_responding:
+                raise ValueError('The planning assistant is busy. Wait for it to finish, then tap Building or retry.')
+            current = self.store.claim_build(record, branch, head, coordinated=True,
+                                             coordinator_id=parent.conversation_id if parent else None)
             try:
-                agent = self.agent
-                if agent is None:
-                    agent = await assistant.new(title=f'Development · {self.build_id}')
-                    if agent is None:
-                        raise RuntimeError('Could not start a development conversation.')
-                    self.agent = agent
-                prompt = f'/developing {self.build_id}'
+                if parent is None:
+                    parent = await assistant.new(title=plan.conversation_title or idea_title(plan.idea_markdown))
+                    if parent is None:
+                        raise RuntimeError('Could not start a coordinator conversation.')
+                self.agent = parent
+                prompt = f'/coordinate-build {self.build_id} {current.attempt}'
                 if feedback is not None:
                     prompt += f'\n\nRevision request (attempt {current.attempt}):\n{feedback.strip()}'
                 elif record.status == 'failed':
                     prompt += f'\n\nResume build attempt {current.attempt}. Preserve existing edits.'
-                self._spawn(self._respond(current, agent, prompt), lease)
+                self._spawn(self._respond(current, parent, prompt), lease)
                 handed_off = True
                 return current
             except (Exception, asyncio.CancelledError) as error:
@@ -187,31 +203,59 @@ class DevelopmentSession:
         reply: asyncio.Future[Any] | None = None
         try:
             reply = asyncio.ensure_future(agent.respond(prompt))
-            if not record.assistant_id:
+            if not record.coordinator_id:
                 while not agent.conversation_id and not reply.done():
                     await asyncio.sleep(0.1)
                 if agent.conversation_id:
-                    self.store.attach_build(record, agent.conversation_id)
+                    self.store.attach_coordinator(record, agent.conversation_id)
             await reply
             if not agent.conversation_id:
-                raise RuntimeError('The development conversation could not be saved.')
-            await self._publish(record)
+                raise RuntimeError('The coordinator conversation could not be saved.')
+            await self._settle(record)
         except asyncio.CancelledError:
             if reply is not None:
                 reply.cancel()
                 await asyncio.gather(reply, return_exceptions=True)
-            self.store.fail_build(record, 'Build was interrupted. Existing edits were left in place.')
+            self._fail_turn(record, 'Build was interrupted. Existing edits were left in place.')
             raise
         except Exception as error:
             if reply is not None and not reply.done():
                 reply.cancel()
                 await asyncio.gather(reply, return_exceptions=True)
-            self.store.fail_build(record, str(error) or type(error).__name__)
+            self._fail_turn(record, str(error) or type(error).__name__)
+
+    @staticmethod
+    def _unknown_helper(record: DevelopmentRecord) -> str:
+        return (f'Helper exit is unverified. In the coordinator conversation, ask it to verify or stop '
+                f'the previous helper for build {record.id}, attempt {record.attempt}. The checkout stays reserved.')
+
+    def _fail_turn(self, record: DevelopmentRecord, error: str) -> None:
+        current = self.record()
+        if current.status == 'building' and current.attempt == record.attempt:
+            if current.coordination == 'running':
+                error += '\n' + self._unknown_helper(current)
+            self.store.fail_build(current, error)
+
+    async def _settle(self, record: DevelopmentRecord) -> None:
+        # A parent turn can end with a product question while the helper is
+        # still unverified. Follow the durable marker across subsequent turns.
+        while True:
+            current = self.record()
+            if current.status != 'building' or current.attempt != record.attempt:
+                return
+            if current.coordination != 'running':
+                await self._publish(current)
+                return
+            await asyncio.sleep(0.25)
 
     async def _publish(self, record: DevelopmentRecord) -> None:
         current = self.record()
         if current.status != 'building' or current.attempt != record.attempt:
             return
+        if current.coordination not in (None, 'joined'):
+            if current.coordination == 'running':
+                raise ValueError(self._unknown_helper(current))
+            raise ValueError('The coordinator finished without starting an implementation helper. Resume to retry.')
         if not current.report:
             raise ValueError('The assistant finished without a build report. Resume the build to try again.')
         branch, head = self._baseline(current)
@@ -222,44 +266,51 @@ class DevelopmentSession:
         try:
             while agent.is_responding:
                 await asyncio.sleep(0.5)
-            await self._publish(record)
+            await self._settle(record)
         except Exception as error:
-            self.store.fail_build(record, str(error) or type(error).__name__)
+            self._fail_turn(record, str(error) or type(error).__name__)
 
-    async def restore(self) -> None:
+    async def restore(self) -> str | None:
         if self.record().status not in ('building', 'committing'):
-            return
+            return None
         lease = self._lease(restoring=True)
         if lease is None:
-            return
+            return None
         handed_off = False
         try:
             record = self.record()
             if record.status == 'committing':
                 await self._reconcile(record)
+                current = self.record()
+                return current.commit_id if current.status == 'committed' else None
             elif record.status == 'building':
                 try:
                     await self.open()
                 except Exception as error:
-                    self.store.fail_build(record, f'Could not reopen the development conversation: {error}')
-                    return
-                if self.agent and self.agent.is_responding:
+                    self._fail_turn(record, f'Could not reopen the development conversation: {error}')
+                    return None
+                if self.agent and (self.agent.is_responding or record.coordination in ('running', 'joined')):
+                    # A saved parent can also be idle between questions and answers,
+                    # or the helper can have joined just before an app exit.
                     self._spawn(self._reattach(record, self.agent), lease)
                     handed_off = True
                 else:
-                    self.store.fail_build(record, 'No active build turn was found. Resume manually; existing edits were left in place.')
+                    self._fail_turn(record, 'No active build turn was found. Resume manually; existing edits were left in place.')
         finally:
             if not handed_off:
                 lease.close()
+        return None
 
-    async def approve(self, record: DevelopmentRecord) -> None:
+    async def approve(self, record: DevelopmentRecord) -> str | None:
         self._check_record(record)
+        if not record.complete_review:
+            raise ValueError('There is no complete review to approve.')
         branch, head = self._baseline(record)
-        if record.status != 'review' or not record.reviewed_tree:
-            raise ValueError('There is no review to approve.')
         tree = record.reviewed_tree
+        assert tree is not None
         lease = self._lease()
         assert lease is not None
+        self.approval_pending = True
         try:
             current = self.store.claim_approval(record, uuid.uuid4().hex)
             assert current.operation_id
@@ -281,8 +332,11 @@ class DevelopmentSession:
                 self.store.block_approval(current, f'Commit outcome is unknown: {error}')
             else:
                 self.store.finish_approval(current, commit_id)
+                return commit_id
         finally:
+            self.approval_pending = False
             lease.close()
+        return None
 
     async def _reconcile(self, record: DevelopmentRecord) -> None:
         branch, head = self._baseline(record)
@@ -306,6 +360,8 @@ class DevelopmentSession:
         lease = self._lease()
         assert lease is not None
         try:
+            if record.coordination == 'running':
+                raise ValueError(self._unknown_helper(record))
             await self.open()
             if self.agent and self.agent.is_responding:
                 raise ValueError('Wait for the development assistant to finish.')

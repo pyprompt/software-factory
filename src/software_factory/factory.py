@@ -10,6 +10,7 @@ from views import (
 
 # PyPrompt's direct-file runner needs the parent package loaded before these submodules.
 import software_factory
+from software_factory.conversation_titles import idea_title as _idea_title
 from software_factory.developing import DevelopmentSession
 from software_factory.development_ui import development_card
 from software_factory.planning import PlanningSession
@@ -72,11 +73,6 @@ def _review(session: PlanningSession) -> None:
                                alignment='leading').padding())
     chat = Button(Image.system('bubble.left.and.bubble.right'), action=discuss)
     Window(_live(viewer, refresh).toolbar(chat), title='Plan', sheet=True).show()
-
-
-def _idea_title(markdown: str) -> str:
-    first_line = markdown.strip().partition("\n")[0]
-    return first_line.lstrip("#").strip() or "Untitled idea"
 
 
 def _show_idea_editor(title: str, markdown: str, on_save: Callable[[str], None]) -> None:
@@ -153,7 +149,7 @@ def build_factory_view(store: TaskStore) -> View:
             footer = Button(
                 Text(hint).font(Font.CAPTION).bold().foreground('#F59E0B'), action=plan,
             ).button_style('plain')
-        return Task(_idea_title(record.idea_markdown), [
+        return Task(record.conversation_title or _idea_title(record.idea_markdown), [
             Step('Idea', 'lightbulb', state == 'idle', edit_idea),
             Step('Planning', icon, state in ('planning', 'waiting_for_input', 'failed'),
                  plan if record.idea_markdown.strip() else None, working=state == 'planning'),
@@ -167,7 +163,7 @@ def build_factory_view(store: TaskStore) -> View:
         if build.id not in build_sessions:
             build_sessions[build.id] = DevelopmentSession(store, build.id)
         return development_card(
-            _idea_title(record.idea_markdown), build, build_sessions[build.id], _live,
+            record.conversation_title or _idea_title(record.idea_markdown), build, build_sessions[build.id], _live,
             on_delete=lambda: delete(record),
         )
 
@@ -177,7 +173,8 @@ def build_factory_view(store: TaskStore) -> View:
         if version == current:
             return
         builds = {record.plan_id: record for record in store.load_developments()}
-        updated = [(record, builds.get(record.plan_id)) for record in store.load_tasks()]
+        updated = [(record, build) for record in store.load_tasks()
+                   if (build := builds.get(record.plan_id)) is None or build.status != 'committed']
         for index, pair in enumerate(updated):
             if index >= len(records):
                 rows.content.insert(index, row_view(*pair))
@@ -208,7 +205,8 @@ def build_factory_view(store: TaskStore) -> View:
             for _, build in snapshot:
                 if build and build.status in ('building', 'committing'):
                     try:
-                        await build_sessions[build.id].restore()
+                        if commit_id := await build_sessions[build.id].restore():
+                            alert('Local commit verified', commit_id)
                     except Exception as error:
                         alert(error)
         for record, build in records:

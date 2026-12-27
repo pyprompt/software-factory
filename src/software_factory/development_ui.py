@@ -21,6 +21,8 @@ def _status(record: DevelopmentRecord) -> str:
         return record.error
     if record.status == 'committed':
         return f'Local commit: {record.commit_id}'
+    if record.status == 'building' and record.coordination == 'running':
+        return 'Helper active or awaiting confirmation · Open Building for updates'
     return {
         'ready': 'Ready to build',
         'building': 'Assistant is working…',
@@ -37,9 +39,20 @@ async def _conversation(session: DevelopmentSession) -> None:
         alert(error)
 
 
+async def _approve_review(session: DevelopmentSession, record: DevelopmentRecord,
+                          on_success: Callable[[], None] | None = None) -> None:
+    if session.approval_pending:
+        return
+    commit_id = await session.approve(record)
+    if commit_id:
+        if on_success:
+            on_success()
+        alert('Local commit created', commit_id)
+
+
 def _build_sheet(session: DevelopmentSession, record: DevelopmentRecord, live: _Live) -> None:
     is_review = record.status in ('review', 'committing', 'committed') and bool(record.reviewed_tree)
-    can_approve = is_review and bool(record.report and record.review_diff and record.review_files)
+    can_approve = record.complete_review
     status = Text('')
     controls = VStack(alignment='leading', spacing=8)
     document = VStack(alignment='leading', spacing=16)
@@ -59,6 +72,13 @@ def _build_sheet(session: DevelopmentSession, record: DevelopmentRecord, live: _
     mode = ''
     busy = ''
     previous: tuple[object, ...] | None = None
+    closed = False
+
+    def close_sheet() -> None:
+        nonlocal closed
+        if not closed:
+            closed = True
+            sheet.close()
 
     async def perform(operation: Callable[[], Awaitable[object]], message: str, *, close: bool = True) -> None:
         nonlocal busy, mode
@@ -73,29 +93,40 @@ def _build_sheet(session: DevelopmentSession, record: DevelopmentRecord, live: _
         else:
             mode = ''
             if close:
-                sheet.close()
+                close_sheet()
         finally:
             busy = ''
             refresh()
 
+    async def dispatch(feedback_text: str | None = None) -> None:
+        attempt = await session.start(record, feedback=feedback_text)
+        close_sheet()
+        await session.show_building(attempt)
+
     async def start() -> None:
-        await perform(lambda: session.start(record), 'Starting the assistant…')
+        await perform(dispatch, 'Starting the assistant…')
 
     async def revise() -> None:
         message = editor.text.strip()
         if not message:
             alert(ValueError('Describe what the assistant should change.'))
             return
-        await perform(lambda: session.start(record, feedback=message), 'Sending feedback…')
+        await perform(lambda: dispatch(message), 'Sending feedback…')
 
     async def approve() -> None:
-        await perform(lambda: session.approve(record), 'Checking and committing the approved changes…', close=False)
+        await perform(lambda: _approve_review(session, record, close_sheet),
+                      'Checking and committing the approved changes…', close=False)
 
     async def abandon() -> None:
         await perform(lambda: session.abandon(record), 'Checking whether the checkout can be released…')
 
     async def check_commit() -> None:
-        await perform(session.restore, 'Checking the outcome of the previous attempt…', close=False)
+        async def recover() -> None:
+            if commit_id := await session.restore():
+                close_sheet()
+                alert('Local commit verified', commit_id)
+
+        await perform(recover, 'Checking the outcome of the previous attempt…', close=False)
 
     async def show_chat() -> None:
         await _conversation(session)
@@ -113,9 +144,14 @@ def _build_sheet(session: DevelopmentSession, record: DevelopmentRecord, live: _
             status.text = str(error)
             controls.content.clear()
             return
+        if closed:
+            return
         same_candidate = (current.attempt, current.review_revision, current.reviewed_tree) == (
             record.attempt, record.review_revision, record.reviewed_tree,
         )
+        if same_candidate and current.status == 'committed' and is_review:
+            close_sheet()
+            return
         same = same_candidate and current.status == record.status
         if busy:
             hint = busy
@@ -126,12 +162,13 @@ def _build_sheet(session: DevelopmentSession, record: DevelopmentRecord, live: _
         else:
             hint = _status(current)
         status.text = hint
-        state = same, same_candidate, mode, busy, current.status, current.assistant_id, current.owns_checkout, current.error
+        state = (same, same_candidate, mode, busy, current.status, current.conversation_id,
+                 current.owns_checkout, current.coordination, current.error, session.approval_pending)
         if previous == state:
             return
         previous = state
         controls.content.clear()
-        if busy:
+        if busy or session.approval_pending:
             return
         if same:
             if mode == 'abandon':
@@ -145,7 +182,7 @@ def _build_sheet(session: DevelopmentSession, record: DevelopmentRecord, live: _
                 controls.content.append(feedback)
                 controls.content.append(Button('Send Feedback', action=revise))
                 controls.content.append(Button('Cancel', action=lambda: set_mode('')))
-            elif current.status == 'failed':
+            elif current.status == 'failed' and current.coordination != 'running':
                 controls.content.append(Button('Resume Build', action=start))
             elif current.status == 'review':
                 controls.content.append(Text(
@@ -153,22 +190,24 @@ def _build_sheet(session: DevelopmentSession, record: DevelopmentRecord, live: _
                 ).font(Font.CAPTION).foreground('secondary'))
                 controls.content.append(Button('Request Changes', action=lambda: set_mode('feedback')))
                 if can_approve:
-                    controls.content.append(Button('Accept Changes & Commit', action=approve))
+                    controls.content.append(Button('Accept & Commit', action=approve))
                 else:
                     controls.content.append(Text('The review is incomplete and cannot be approved.').font(Font.CAPTION))
-            if not mode and current.owns_checkout and current.status in ('failed', 'review'):
+            if (not mode and current.owns_checkout and current.status in ('failed', 'review')
+                    and current.coordination != 'running'):
                 controls.content.append(Button('Abandon Build', action=lambda: set_mode('abandon')))
         if same_candidate and current.status == 'committing' and current.error and not mode:
             controls.content.append(Button('Check Commit Outcome', action=check_commit))
-        if current.assistant_id and not mode:
+        if current.conversation_id and not mode:
             controls.content.append(Button('Development Conversation', action=show_chat))
 
-    refresh()
     sections = (document, controls) if is_review else (controls, document)
     viewer = ScrollView(VStack(status.font(Font.CAPTION), *sections, alignment='leading', spacing=16).padding())
     title = 'Review Changes' if is_review else 'Development Plan'
     sheet = Window(live(viewer, refresh), title=title, sheet=True)
-    sheet.show()
+    refresh()
+    if not closed:
+        sheet.show()
 
 
 def development_card(
@@ -176,7 +215,13 @@ def development_card(
     *, on_delete: Callable[[], None],
 ) -> Task:
     def details() -> None:
-        _build_sheet(session, session.record(), live)
+        _build_sheet(session, record, live)
+
+    async def accept() -> None:
+        try:
+            await _approve_review(session, record)
+        except Exception as error:
+            alert(error)
 
     def accepted_plan() -> None:
         viewer = ScrollView(VStack(
@@ -197,18 +242,21 @@ def development_card(
     failed = state == 'failed'
     building = state == 'building'
     in_review = state in ('review', 'committing')
-    committed = state == 'committed'
+    can_accept = record.complete_review and not session.approval_pending
     hint = 'Tap Building to start' if ready else _status(record)
     footer: View = Text(hint).font(Font.CAPTION).foreground('#F3F3F3')
     if failed:
         footer = Button(footer, action=details).button_style('plain')
+    elif can_accept:
+        footer = VStack(footer, Text('Accept & Commit creates one local commit.').font(Font.CAPTION),
+                        alignment='leading', spacing=4)
     return Task(title, [
         Step('Ready', 'doc.text', ready, accepted_plan),
         Step('Building', 'exclamationmark' if failed else 'hammer', building or failed,
-             conversation if ready or building or record.assistant_id else None, working=building),
-        Step('Review', 'arrow.triangle.branch', in_review, details if in_review or committed else None,
+             conversation if ready or building or record.conversation_id else None, working=building),
+        Step('Review', 'arrow.triangle.branch', in_review, details if in_review else None),
+        Step('Accept & Commit', 'checkmark', can_accept or state == 'committing', accept if can_accept else None,
              working=state == 'committing' and not record.error),
-        Step('Committed', 'checkmark', committed, details if committed else None),
     ], footer, on_delete=on_delete, delete_prompt=(
         'Permanently delete this card and its saved idea, plan, and development record? '
         'This does not delete Git files or commits.'

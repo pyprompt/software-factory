@@ -43,8 +43,12 @@ class PlanningSession:
             if record.status in ('idle', 'failed') and not self.busy:
                 self.store.claim(record)
                 try:
+                    title = self.record().conversation_title
+                    assert title is not None
                     if self.agent is None:
-                        self.agent = await assistant.new(title=f'Planning · {self.plan_id}')
+                        self.agent = await assistant.new(title=title)
+                    elif record.assistant_id:
+                        assistant.rename(record.assistant_id, title)
                     self.start(f'/planning {self.plan_id} {record.idea_markdown}')
                 except (Exception, asyncio.CancelledError):
                     self.store.fail(self.plan_id)

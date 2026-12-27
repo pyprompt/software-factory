@@ -4,6 +4,8 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
+from software_factory.conversation_titles import fantasy_title
+
 
 DATABASE_PATH = Path(__file__).resolve().parents[2] / 'factory.sqlite'
 DEFAULT_STEPS = ('Idea', 'Planning', 'Plan', 'Accept')
@@ -17,6 +19,7 @@ class TaskRecord:
     plan: str | None = None
     assistant_id: str | None = None
     status: str = 'idle'
+    conversation_title: str | None = None
     steps: tuple[str, ...] = DEFAULT_STEPS
 
 
@@ -39,11 +42,26 @@ class DevelopmentRecord:
     owns_checkout: bool = False
     review_diff: str | None = None
     review_files: tuple[str, ...] = ()
+    coordinator_id: str | None = None
+    coordination: str | None = None
+
+    @property
+    def conversation_id(self) -> str | None:
+        if self.coordination is not None:
+            return self.coordinator_id
+        return self.assistant_id
+
+    @property
+    def complete_review(self) -> bool:
+        return self.status == 'review' and bool(
+            self.report and self.reviewed_tree and self.review_diff and self.review_files
+            and (self.coordination is None or self.coordination == 'joined')
+        )
 
 
 _BUILD_FIELDS = '''id, plan_id, accepted_plan, assistant_id, status, attempt, report,
     error, branch, baseline, reviewed_tree, review_revision, operation_id, commit_id,
-    checkout_slot IS NOT NULL, review_diff, review_files'''
+    checkout_slot IS NOT NULL, review_diff, review_files, coordinator_id, coordination'''
 
 
 def _build_record(row: tuple) -> DevelopmentRecord:
@@ -52,6 +70,7 @@ def _build_record(row: tuple) -> DevelopmentRecord:
         status=row[4], attempt=row[5], report=row[6], error=row[7], branch=row[8], baseline=row[9],
         reviewed_tree=row[10], review_revision=row[11], operation_id=row[12], commit_id=row[13],
         owns_checkout=bool(row[14]), review_diff=row[15], review_files=tuple(json.loads(row[16])),
+        coordinator_id=row[17], coordination=row[18],
     )
 
 
@@ -121,6 +140,14 @@ class TaskStore:
                         THEN 'idle' ELSE 'ready' END WHERE id = NEW.id;
                 END;
             ''')
+            for table, columns in (
+                ('plans', ('conversation_title',)),
+                ('developments', ('coordinator_id', 'coordination')),
+            ):
+                existing = {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
+                for column in columns:
+                    if column not in existing:
+                        db.execute(f'ALTER TABLE {table} ADD COLUMN {column} TEXT')
             if 'idea_markdown' in {row[1] for row in db.execute('PRAGMA table_info(tasks)')}:
                 db.execute('INSERT INTO plans(id, idea) SELECT id, idea_markdown FROM tasks')
                 db.execute('ALTER TABLE tasks ADD COLUMN plan_id INTEGER REFERENCES plans(id)')
@@ -146,13 +173,13 @@ class TaskStore:
     def load_tasks(self) -> list[TaskRecord]:
         with closing(self._connect()) as db:
             return [TaskRecord(*row) for row in db.execute('''
-                SELECT t.id, p.id, p.idea, p.plan, p.assistant_id, p.status
+                SELECT t.id, p.id, p.idea, p.plan, p.assistant_id, p.status, p.conversation_title
                 FROM tasks t JOIN plans p ON p.id=t.plan_id ORDER BY t.id
             ''')]
 
     def get_plan(self, plan_id: int) -> TaskRecord:
         with closing(self._connect()) as db:
-            row = db.execute('''SELECT t.id, p.id, p.idea, p.plan, p.assistant_id, p.status
+            row = db.execute('''SELECT t.id, p.id, p.idea, p.plan, p.assistant_id, p.status, p.conversation_title
                 FROM plans p JOIN tasks t ON t.plan_id=p.id WHERE p.id=?''', (plan_id,)).fetchone()
             if not row:
                 raise ValueError('Plan not found.')
@@ -167,6 +194,9 @@ class TaskStore:
                 raise ValueError('This card has changed. Please try again.')
             if current[0] == 'planning':
                 raise ValueError('Cancel planning or wait for it to finish before deleting this card.')
+            if db.execute('''SELECT 1 FROM developments WHERE plan_id=? AND status='committed' ''',
+                          (record.plan_id,)).fetchone():
+                raise ValueError('This build is committed; its saved record is retained.')
             if db.execute('''SELECT 1 FROM developments WHERE plan_id=?
                 AND (checkout_slot IS NOT NULL OR status='committing')''', (record.plan_id,)).fetchone():
                 raise ValueError('This build owns the checkout or needs commit recovery. Resolve it before deleting.')
@@ -209,9 +239,10 @@ class TaskStore:
     def claim(self, record: TaskRecord) -> None:
         if not record.idea_markdown.strip() or record.status not in ('idle','failed','waiting_for_input'):
             raise ValueError('Cannot start planning now.')
-        self._change('''UPDATE plans SET status='planning'
+        title = record.conversation_title or fantasy_title()
+        self._change('''UPDATE plans SET status='planning', conversation_title=coalesce(conversation_title, ?)
             WHERE id=? AND status=? AND idea=? AND assistant_id IS ?''',
-            (record.plan_id, record.status, record.idea_markdown, record.assistant_id))
+            (title, record.plan_id, record.status, record.idea_markdown, record.assistant_id))
 
     def attach(self, plan_id: int, conversation_id: str) -> None:
         self._change('UPDATE plans SET assistant_id=? WHERE id=? AND assistant_id IS NULL',
@@ -279,23 +310,54 @@ class TaskStore:
                 raise ValueError(message)
             return self._get_build(db, record.id)
 
-    def claim_build(self, record: DevelopmentRecord, branch: str, baseline: str) -> DevelopmentRecord:
+    def claim_build(self, record: DevelopmentRecord, branch: str, baseline: str, *,
+                    coordinated: bool = False, coordinator_id: str | None = None) -> DevelopmentRecord:
         """Reserve a Git checkout and claim exactly one new development attempt."""
         if not branch or not baseline or record.status not in ('ready', 'failed', 'review'):
             raise ValueError('Cannot start a build now.')
+        if record.coordination == 'running':
+            raise ValueError('Verify the previous helper has stopped in the coordinator conversation before resuming.')
+        coordinated = coordinated or record.coordination is not None
         return self._build_change(record, '''status='building', checkout_slot=1, branch=?, baseline=?,
             attempt=attempt+1, report=NULL, error=NULL, reviewed_tree=NULL,
-            review_diff=NULL, review_files='[]', operation_id=NULL''', (branch, baseline),
-            condition='''(checkout_slot IS NULL OR (branch=? AND baseline=?)) AND NOT EXISTS
+            review_diff=NULL, review_files='[]', operation_id=NULL, coordination=?,
+            coordinator_id=coalesce(coordinator_id, ?)''',
+            (branch, baseline, 'waiting' if coordinated else None, coordinator_id),
+            condition='''(coordination IS NULL OR coordination!='running')
+                AND (checkout_slot IS NULL OR (branch=? AND baseline=?)) AND NOT EXISTS
                 (SELECT 1 FROM developments WHERE checkout_slot=1 AND id!=?)''',
             extra=(branch, baseline, record.id),
             message='The build changed, its checkout moved, or another build owns the checkout.')
+
+    def attach_coordinator(self, record: DevelopmentRecord, conversation_id: str) -> DevelopmentRecord:
+        if record.status != 'building' or not conversation_id.strip():
+            raise ValueError('Cannot attach this coordinator conversation.')
+        return self._build_change(record, 'coordinator_id=?', (conversation_id,),
+                                  condition='coordination IS NOT NULL AND (coordinator_id IS NULL OR coordinator_id=?)',
+                                  extra=(conversation_id,))
+
+    def coordinate(self, build_id: int, attempt: int, action: str) -> DevelopmentRecord:
+        """Record helper intent/exit for this exact attempt, never infer it from a report."""
+        record = self.get_build(build_id)
+        if record.attempt != attempt or record.coordination is None:
+            raise ValueError('This is not the current coordinated attempt.')
+        if action == 'begin' and record.status == 'building':
+            return self._build_change(record, "coordination='running'", (),
+                                      condition="coordination='waiting' AND coordinator_id IS NOT NULL")
+        if action == 'join' and record.status == 'building':
+            return self._build_change(record, "coordination='joined'", (), condition="coordination='running'")
+        if action == 'stopped' and record.status in ('building', 'failed'):
+            return self._build_change(record, "coordination='joined', status='failed', error=?",
+                                      ('Helper stopped. Resume or release the checkout.',),
+                                      condition="coordination='running'")
+        raise ValueError('That coordination action is not valid for this attempt.')
 
     def attach_build(self, record: DevelopmentRecord, conversation_id: str) -> DevelopmentRecord:
         if record.status != 'building' or not conversation_id.strip():
             raise ValueError('Cannot attach this development conversation.')
         return self._build_change(record, 'assistant_id=?', (conversation_id,),
-                                  condition='assistant_id IS NULL OR assistant_id=?', extra=(conversation_id,))
+                                  condition='coordination IS NULL AND (assistant_id IS NULL OR assistant_id=?)',
+                                  extra=(conversation_id,))
 
     def report_build(self, build_id: int, attempt: int, markdown: str) -> DevelopmentRecord:
         """Store the first report from the currently active attempt; Git review happens separately."""
@@ -320,14 +382,16 @@ class TaskStore:
             raise ValueError('There are no reviewable changes for this attempt.')
         return self._build_change(record, '''status='review', reviewed_tree=?, review_revision=review_revision+1,
             review_diff=?, review_files=?, error=NULL''', (tree, diff, json.dumps(files)),
-            condition='report IS NOT NULL')
+            condition="report IS NOT NULL AND (coordination IS NULL OR coordination='joined')")
 
     def claim_approval(self, record: DevelopmentRecord, operation_id: str) -> DevelopmentRecord:
         """Persist the operation before any write to the real Git index."""
-        if record.status != 'review' or not record.reviewed_tree or not operation_id.strip():
-            raise ValueError('There is no review to approve.')
+        if not record.complete_review or not operation_id.strip():
+            raise ValueError('There is no complete review to approve.')
         return self._build_change(record, "status='committing', operation_id=?, error=NULL", (operation_id,),
-                                  condition='reviewed_tree=? AND branch IS ? AND baseline IS ?',
+                                  condition='''reviewed_tree=? AND branch IS ? AND baseline IS ?
+                                      AND report IS NOT NULL AND length(review_diff)>0 AND review_files!='[]'
+                                      AND (coordination IS NULL OR coordination='joined')''',
                                   extra=(record.reviewed_tree, record.branch, record.baseline))
 
     def reject_approval(self, record: DevelopmentRecord, error: str,
@@ -358,4 +422,6 @@ class TaskStore:
             raise ValueError('Cannot release this checkout while work or commit recovery is active.')
         return self._build_change(record, '''status='ready', checkout_slot=NULL, branch=NULL,
             baseline=NULL, report=NULL, error=NULL, reviewed_tree=NULL,
-            review_diff=NULL, review_files='[]', operation_id=NULL''', ())
+            review_diff=NULL, review_files='[]', operation_id=NULL''', (),
+            condition="coordination IS NULL OR coordination!='running'",
+            message='Verify the previous helper has stopped before releasing the checkout.')

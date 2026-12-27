@@ -22,15 +22,26 @@ is active. Disconnect and reconnect if the database file is replaced.
 
 ## Developing accepted plans
 
-Accepting a plan replaces its planning card in place with a development card
-under the same idea title. It does not start an assistant or approve a commit.
-**Ready** opens a read-only copy of the exact accepted plan. Tap **Building** on
-the card to start the build and open the conversation once it is saved. Later
-**Building** taps reopen the conversation without sending another message.
-At **Review**, read the report, file list, and Git diff.
-Use **Request Changes** to send feedback in the same conversation, or **Accept
-Changes & Commit** to make one local commit of exactly the reviewed Git tree.
-The app does not push or merge. Use a new idea card for a later plan revision.
+Starting planning gives the conversation and the card a shared fantasy name.
+The name stays with the card through retries and development; the idea text is
+not changed. An untitled legacy card still shows its idea heading.
+
+Accepting a plan saves the exact accepted snapshot and moves the card to
+**Ready**. It does not start development or approve a commit. Tap **Building**
+to start one attempt. The planning assistant coordinates in the same conversation
+and delegates implementation to a native helper. The planner relays questions
+and revision feedback; answer product questions in the planning conversation.
+Later **Building** taps reopen the coordinator without sending another message.
+If a legacy plan has no accessible planning chat, the app links a coordinator
+conversation for it and reuses that conversation.
+
+**Review** becomes available only after the current helper reports and the
+coordinator confirms the helper has finished editing. Review the report, file
+list and Git diff before choosing **Accept & Commit** on the card or in Review.
+It makes one local commit of exactly the reviewed Git tree; it does not push or
+merge. **Request Changes** sends feedback to the same coordinator instead. A
+verified commit removes the card from the active list, but retains the plan,
+conversation, build record and commit ID. Use a new idea for a later plan revision.
 
 Only one development build or review may use the project checkout at a time.
 Start on a local branch with an existing commit, a clean index and working tree
@@ -39,9 +50,12 @@ operation in progress. Do not edit, stage, switch branches, or run Git writes in
 that checkout during development or review. Those changes could invalidate the
 review, or be included in the proposed commit if made before review capture.
 
-If a build stops, use **Resume Build** after checking the reported error. The
-app leaves edits intact and does not resend turns on launch. If approval detects
-new changes, it will not commit; resume to create a fresh review. For a blocked
+The app leaves edits intact and does not resend turns on launch. If helper exit
+is unverified, open **Building** and ask the coordinator to verify or stop that
+helper. **Resume Build** and **Abandon Build** stay blocked until it confirms
+that the helper has stopped. If the helper cannot be verified, the card and
+checkout reservation remain in place. If approval detects new changes, it will
+not commit; resume to create a fresh review. For a blocked
 approval, use **Check Commit Outcome** after investigating the error. This
 verifies Git history and index state; it never retries a commit. Do not delete
 Git locks or change the index until you know no Git operation is active. To

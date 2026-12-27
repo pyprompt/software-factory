@@ -5,6 +5,7 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
+import software_factory.task_store as task_store
 
 from software_factory.task_store import DevelopmentRecord, TaskStore
 
@@ -140,9 +141,11 @@ class DevelopmentStoreTests(unittest.TestCase):
         self.assertEqual((done.commit_id, done.reviewed_tree, done.operation_id), ('commit', 'tree', 'op2'))
         self.assertFalse(done.owns_checkout)
         self.store.claim_build(second, 'main', 'commit')
-        self.store.delete_task(self.store.get_plan(first.plan_id))
-        with self.assertRaises(ValueError):
-            self.store.get_build(first.id)
+        with self.assertRaisesRegex(ValueError, 'retained'):
+            self.store.delete_task(self.store.get_plan(first.plan_id))
+        reloaded = TaskStore(self.path)
+        self.assertEqual(reloaded.get_build(first.id), done)
+        self.assertEqual(reloaded.get_plan(first.plan_id).status, 'accepted')
 
     def test_stale_review_and_abandonment_preserve_monotonic_revision_and_attempt(self) -> None:
         first, second = self.accept(), self.accept()
@@ -167,6 +170,74 @@ class DevelopmentStoreTests(unittest.TestCase):
         self.assertEqual(new_review.attempt, review.attempt + 1)
         self.store.abandon_build(new_review)
         self.assertEqual(self.store.claim_build(second, 'main', 'base').status, 'building')
+
+    def test_title_and_coordinator_columns_migrate_without_reinterpreting_legacy_routes(self) -> None:
+        build = self.accept()
+        legacy = self.store.claim_build(build, 'main', 'base')
+        legacy = self.store.attach_build(legacy, 'standalone')
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('ALTER TABLE plans DROP COLUMN conversation_title')
+            db.execute('ALTER TABLE developments DROP COLUMN coordination')
+            db.execute('ALTER TABLE developments DROP COLUMN coordinator_id')
+        reopened = TaskStore(self.path)
+        self.assertIsNone(reopened.get_plan(build.plan_id).conversation_title)
+        self.assertEqual(reopened.get_build(build.id), legacy)
+        self.assertEqual(TaskStore(self.path).get_build(build.id).conversation_id, 'standalone')
+        failed = reopened.fail_build(legacy, 'Interrupted')
+        coordinated = reopened.claim_build(failed, 'main', 'base', coordinated=True, coordinator_id='parent')
+        self.assertEqual(coordinated.assistant_id, 'standalone')
+        self.assertEqual(coordinated.conversation_id, 'parent')
+
+    def test_fantasy_title_is_saved_only_on_claim_and_survives_retry_and_acceptance(self) -> None:
+        idea = self.store.add_idea('# Idea title\n\nOriginal text')
+        self.assertIsNone(idea.conversation_title)
+        def fantasy_title() -> str:
+            return next(names)
+
+        names = iter(('The Lanternforge', 'The Mistkeep'))
+        self.addCleanup(setattr, task_store, 'fantasy_title', task_store.fantasy_title)
+        task_store.fantasy_title = fantasy_title
+        self.store.claim(idea)
+        with self.assertRaises(ValueError):
+            self.store.claim(idea)
+        self.store.fail(idea.plan_id)
+        self.store.claim(self.store.get_plan(idea.plan_id))
+        self.store.update_plan(idea.plan_id, '# Different plan heading')
+        self.store.accept(self.store.get_plan(idea.plan_id))
+        updated = TaskStore(self.path).load_tasks()[0]
+        self.assertEqual(updated.conversation_title, 'The Lanternforge')
+        self.assertEqual(updated.idea_markdown, idea.idea_markdown)
+        self.assertEqual(updated.status, 'accepted')
+
+    def test_coordination_rejects_duplicate_and_stale_callbacks(self) -> None:
+        build = self.accept()
+        active = self.store.claim_build(build, 'main', 'base', coordinated=True)
+        with self.assertRaises(ValueError):
+            self.store.coordinate(active.id, active.attempt, 'begin')
+        self.store.attach_coordinator(active, 'parent')
+        self.store.coordinate(active.id, active.attempt, 'begin')
+        with self.assertRaises(ValueError):
+            self.store.coordinate(active.id, active.attempt, 'begin')
+        self.store.report_build(active.id, active.attempt, 'Report without join')
+        with self.assertRaises(ValueError):
+            self.store.review_build(active, 'tree', 'diff', ('file',))
+        failed = self.store.fail_build(active, 'Parent stopped')
+        with self.assertRaises(ValueError):
+            self.store.claim_build(failed, 'main', 'base', coordinated=True)
+        with self.assertRaises(ValueError):
+            self.store.abandon_build(failed)
+        stopped = self.store.coordinate(active.id, active.attempt, 'stopped')
+        resumed = self.store.claim_build(stopped, 'main', 'base', coordinated=True)
+        self.assertEqual(resumed.coordination, 'waiting')
+        self.assertEqual(resumed.coordinator_id, 'parent')
+        self.assertIsNone(resumed.report)
+        for callback in ('begin', 'join', 'stopped'):
+            with self.assertRaises(ValueError):
+                self.store.coordinate(active.id, active.attempt, callback)
+        self.store.coordinate(resumed.id, resumed.attempt, 'begin')
+        self.store.coordinate(resumed.id, resumed.attempt, 'join')
+        with self.assertRaises(ValueError):
+            self.store.review_build(resumed, 'tree', 'diff', ('file',))
 
     def test_deleted_build_ids_are_not_reused_by_late_assistant_reports(self) -> None:
         old = self.accept()
