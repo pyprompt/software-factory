@@ -145,9 +145,6 @@ def _build_sheet(session: DevelopmentSession, record: DevelopmentRecord, live: _
                 controls.content.append(feedback)
                 controls.content.append(Button('Send Feedback', action=revise))
                 controls.content.append(Button('Cancel', action=lambda: set_mode('')))
-            elif current.status == 'ready':
-                controls.content.append(Text(_CHECKOUT_NOTICE).font(Font.CAPTION).foreground('secondary'))
-                controls.content.append(Button('Start Build', action=start))
             elif current.status == 'failed':
                 controls.content.append(Button('Resume Build', action=start))
             elif current.status == 'review':
@@ -174,19 +171,26 @@ def _build_sheet(session: DevelopmentSession, record: DevelopmentRecord, live: _
     sheet.show()
 
 
-def development_card(record: DevelopmentRecord, session: DevelopmentSession, live: _Live) -> Task:
+def development_card(
+    title: str, record: DevelopmentRecord, session: DevelopmentSession, live: _Live,
+    *, on_delete: Callable[[], None],
+) -> Task:
     def details() -> None:
         _build_sheet(session, session.record(), live)
 
     def accepted_plan() -> None:
-        if session.record().status == 'ready':
-            details()
-            return
-        viewer = ScrollView(Markdown(record.accepted_plan).padding())
+        viewer = ScrollView(VStack(
+            Text(_CHECKOUT_NOTICE).font(Font.CAPTION).foreground('secondary'),
+            Markdown(record.accepted_plan),
+            alignment='leading', spacing=16,
+        ).padding())
         Window(viewer, title='Accepted Plan', sheet=True).show()
 
     async def conversation() -> None:
-        await _conversation(session)
+        try:
+            await session.show_building(record)
+        except Exception as error:
+            alert(error)
 
     state = record.status
     ready = state == 'ready'
@@ -194,14 +198,18 @@ def development_card(record: DevelopmentRecord, session: DevelopmentSession, liv
     building = state == 'building'
     in_review = state in ('review', 'committing')
     committed = state == 'committed'
-    footer: View = Text(_status(record)).font(Font.CAPTION).foreground('#F3F3F3')
+    hint = 'Tap Building to start' if ready else _status(record)
+    footer: View = Text(hint).font(Font.CAPTION).foreground('#F3F3F3')
     if failed:
         footer = Button(footer, action=details).button_style('plain')
-    return Task('Development', [
+    return Task(title, [
         Step('Ready', 'doc.text', ready, accepted_plan),
         Step('Building', 'exclamationmark' if failed else 'hammer', building or failed,
-             conversation if building or record.assistant_id else None, working=building),
+             conversation if ready or building or record.assistant_id else None, working=building),
         Step('Review', 'arrow.triangle.branch', in_review, details if in_review or committed else None,
              working=state == 'committing' and not record.error),
         Step('Committed', 'checkmark', committed, details if committed else None),
-    ], footer)
+    ], footer, on_delete=on_delete, delete_prompt=(
+        'Permanently delete this card and its saved idea, plan, and development record? '
+        'This does not delete Git files or commits.'
+    ))

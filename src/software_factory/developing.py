@@ -50,6 +50,7 @@ class DevelopmentSession:
         self.agent: Agent | None = None
         self.task: asyncio.Task[None] | None = None
         self._opening = asyncio.Lock()
+        self._presenting = False
 
     def record(self) -> DevelopmentRecord:
         return self.store.get_build(self.build_id)
@@ -84,6 +85,37 @@ class DevelopmentSession:
             raise ValueError('The development conversation has not been saved yet.')
         await assistant.show(conversation_id)
 
+    async def show_building(self, rendered: DevelopmentRecord) -> None:
+        """Start from a ready card, or reopen the current attempt without dispatching."""
+        self._check_record(rendered)
+        if self._presenting:
+            return
+        self._presenting = True
+        try:
+            current = self.record()
+            if rendered.status == current.status == 'ready':
+                current = await self.start(rendered)
+            await self._show_attempt(current.attempt)
+        finally:
+            self._presenting = False
+
+    async def _show_attempt(self, attempt: int) -> None:
+        task = self.task
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 30
+        while True:
+            current = self.record()
+            if current.attempt != attempt:
+                raise ValueError('The build attempt changed. Tap Building again to reopen it.')
+            if current.assistant_id:
+                await assistant.show(current.assistant_id)
+                return
+            if current.status != 'building' or (task is not None and task.done()):
+                raise ValueError(current.error or 'The development conversation was not saved.')
+            if loop.time() >= deadline:
+                raise ValueError('The development conversation is not saved yet. Tap Building again to retry opening it.')
+            await asyncio.sleep(0.1)
+
     @staticmethod
     def _baseline(record: DevelopmentRecord) -> tuple[str, str]:
         if not record.branch or not record.baseline:
@@ -109,7 +141,7 @@ class DevelopmentSession:
         if record.id != self.build_id:
             raise ValueError('This action belongs to a different build.')
 
-    async def start(self, record: DevelopmentRecord, feedback: str | None = None) -> None:
+    async def start(self, record: DevelopmentRecord, feedback: str | None = None) -> DevelopmentRecord:
         self._check_record(record)
         if record.status not in ('ready', 'failed', 'review'):
             raise ValueError('This build cannot be started now.')
@@ -143,6 +175,7 @@ class DevelopmentSession:
                     prompt += f'\n\nResume build attempt {current.attempt}. Preserve existing edits.'
                 self._spawn(self._respond(current, agent, prompt), lease)
                 handed_off = True
+                return current
             except (Exception, asyncio.CancelledError) as error:
                 self.store.fail_build(current, str(error) or 'Build start was interrupted.')
                 raise
@@ -151,8 +184,9 @@ class DevelopmentSession:
                 lease.close()
 
     async def _respond(self, record: DevelopmentRecord, agent: Agent, prompt: str) -> None:
-        reply = asyncio.ensure_future(agent.respond(prompt))
+        reply: asyncio.Future[Any] | None = None
         try:
+            reply = asyncio.ensure_future(agent.respond(prompt))
             if not record.assistant_id:
                 while not agent.conversation_id and not reply.done():
                     await asyncio.sleep(0.1)
@@ -163,12 +197,13 @@ class DevelopmentSession:
                 raise RuntimeError('The development conversation could not be saved.')
             await self._publish(record)
         except asyncio.CancelledError:
-            reply.cancel()
-            await asyncio.gather(reply, return_exceptions=True)
+            if reply is not None:
+                reply.cancel()
+                await asyncio.gather(reply, return_exceptions=True)
             self.store.fail_build(record, 'Build was interrupted. Existing edits were left in place.')
             raise
         except Exception as error:
-            if not reply.done():
+            if reply is not None and not reply.done():
                 reply.cancel()
                 await asyncio.gather(reply, return_exceptions=True)
             self.store.fail_build(record, str(error) or type(error).__name__)

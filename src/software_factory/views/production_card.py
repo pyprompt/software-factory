@@ -18,7 +18,8 @@ class Task(View):
     """A production card with a title and an ordered row of steps."""
 
     def __init__(self, title: str, steps: Sequence[Step] = (), footer: View | None = None,
-                 *, on_delete: Callable[[], None] | None = None) -> None:
+                 *, on_delete: Callable[[], None] | None = None,
+                 delete_prompt: str = 'Permanently delete this card, idea and plan?') -> None:
         super().__init__()
         self._steps = tuple(steps)
         self._active_step: int | None = next(
@@ -42,7 +43,7 @@ class Task(View):
 
             def confirm() -> None:
                 body.content[1] = VStack(
-                    Text('Permanently delete this card, idea and plan?')
+                    Text(delete_prompt)
                         .font(Font.SUBHEADLINE).foreground('#FFFFFF'),
                     HStack(Button('Cancel', action=cancel, role='cancel'),
                            Button('Delete', action=on_delete, role='destructive'), spacing=16),

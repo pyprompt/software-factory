@@ -22,10 +22,12 @@ is active. Disconnect and reconnect if the database file is replaced.
 
 ## Developing accepted plans
 
-Accepting a plan adds a **Development** card; it does not start an assistant or
-approve a commit. Open **Ready** to read the accepted snapshot, then tap **Start
-Build**. The **Building** step opens the development conversation without
-sending another message. At **Review**, read the report, file list, and Git diff.
+Accepting a plan replaces its planning card in place with a development card
+under the same idea title. It does not start an assistant or approve a commit.
+**Ready** opens a read-only copy of the exact accepted plan. Tap **Building** on
+the card to start the build and open the conversation once it is saved. Later
+**Building** taps reopen the conversation without sending another message.
+At **Review**, read the report, file list, and Git diff.
 Use **Request Changes** to send feedback in the same conversation, or **Accept
 Changes & Commit** to make one local commit of exactly the reviewed Git tree.
 The app does not push or merge. Use a new idea card for a later plan revision.

@@ -109,8 +109,20 @@ def build_factory_view(store: TaskStore) -> View:
     version = -1
     builds_restored = False
 
+    def delete(record: TaskRecord) -> None:
+        try:
+            session = sessions.get(record.plan_id)
+            if session is not None and session.busy:
+                raise ValueError('Cancel planning or wait for the assistant to finish before deleting this card.')
+            store.delete_task(record)
+            refresh()
+        except (ValueError, sqlite3.Error) as error:
+            alert(error)
+
     def task_view(record: TaskRecord) -> Task:
-        session = sessions.setdefault(record.plan_id, PlanningSession(store, record.plan_id))
+        if record.plan_id not in sessions:
+            sessions[record.plan_id] = PlanningSession(store, record.plan_id)
+        session = sessions[record.plan_id]
         state = record.status
 
         def save_edit(markdown: str) -> None:
@@ -125,16 +137,6 @@ def build_factory_view(store: TaskStore) -> View:
 
         def review() -> None:
             _review(session)
-
-        def delete() -> None:
-            try:
-                if session.busy:
-                    raise ValueError('Cancel planning or wait for the assistant to finish before deleting this card.')
-                store.delete_task(record)
-                sessions.pop(record.plan_id, None)
-                refresh()
-            except (ValueError, sqlite3.Error) as error:
-                alert(error)
 
         def accept() -> None:
             try:
@@ -157,16 +159,17 @@ def build_factory_view(store: TaskStore) -> View:
                  plan if record.idea_markdown.strip() else None, working=state == 'planning'),
             Step('Plan', 'list.bullet', state == 'ready', review if record.plan else None),
             Step('Accept', 'checkmark', state == 'accepted', accept if state == 'ready' else None),
-        ], footer, on_delete=delete)
+        ], footer, on_delete=lambda: delete(record))
 
     def row_view(record: TaskRecord, build: DevelopmentRecord | None) -> View:
-        idea = task_view(record)
         if build is None:
-            return idea
+            return task_view(record)
         if build.id not in build_sessions:
             build_sessions[build.id] = DevelopmentSession(store, build.id)
-        development = development_card(build, build_sessions[build.id], _live)
-        return VStack(idea, development.padding(12, edges='leading'), alignment='leading', spacing=8)
+        return development_card(
+            _idea_title(record.idea_markdown), build, build_sessions[build.id], _live,
+            on_delete=lambda: delete(record),
+        )
 
     def refresh() -> None:
         nonlocal version, records
@@ -182,8 +185,11 @@ def build_factory_view(store: TaskStore) -> View:
                 rows.content[index] = row_view(*pair)
         for index in range(len(records) - 1, len(updated) - 1, -1):
             del rows.content[index]
-        removed = build_sessions.keys() - {build.id for _, build in updated if build is not None}
-        for build_id in removed:
+        removed_plans = sessions.keys() - {record.plan_id for record, _ in updated}
+        for plan_id in removed_plans:
+            sessions.pop(plan_id)
+        removed_builds = build_sessions.keys() - {build.id for _, build in updated if build is not None}
+        for build_id in removed_builds:
             build_sessions.pop(build_id)
         records, version = updated, current
 
@@ -205,10 +211,13 @@ def build_factory_view(store: TaskStore) -> View:
                         await build_sessions[build.id].restore()
                     except Exception as error:
                         alert(error)
-        for record, _ in snapshot:
-            if record.status == 'planning':
+        for record, build in records:
+            if build is None and record.status == 'planning':
+                session = sessions.get(record.plan_id)
+                if session is None:
+                    continue
                 try:
-                    await sessions[record.plan_id].open(restore=True)
+                    await session.open(restore=True)
                 except Exception as error:
                     alert(error)
 

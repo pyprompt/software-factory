@@ -18,14 +18,21 @@ class FakeBuilder:
         self.is_responding = False
         self.prompts: list[str] = []
         self.reports = True
+        self.launch_error: RuntimeError | None = None
+        self.save = asyncio.Event()
+        self.save.set()
         self.release = asyncio.Event()
         self.started = asyncio.Event()
 
     async def respond(self, prompt: str) -> None:
         self.prompts.append(prompt)
         self.is_responding = True
-        self.conversation_id = 'development-conversation'
         self.started.set()
+        await self.save.wait()
+        if self.launch_error:
+            self.is_responding = False
+            raise self.launch_error
+        self.conversation_id = 'development-conversation'
         await self.release.wait()
         self.is_responding = False
         if self.reports:
@@ -50,6 +57,7 @@ class DevelopmentSessionTests(unittest.IsolatedAsyncioTestCase):
         self.capture_calls = 0
         self.commit_calls = 0
         self.recover_calls = 0
+        self.preflight_error: GitError | None = None
         self.capture_error: GitError | None = None
         self.commit_error: GitError | None = None
 
@@ -63,6 +71,11 @@ class DevelopmentSessionTests(unittest.IsolatedAsyncioTestCase):
 
         async def show_saved(saved_id: str) -> None:
             self.show_calls.append(saved_id)
+
+        def preflight(_root: Path) -> Baseline:
+            if self.preflight_error:
+                raise self.preflight_error
+            return Baseline('refs/heads/main', 'a')
 
         def capture(*_args: object) -> Candidate:
             self.capture_calls += 1
@@ -87,7 +100,7 @@ class DevelopmentSessionTests(unittest.IsolatedAsyncioTestCase):
         replace(developing.assistant, 'new', new)
         replace(developing.assistant, 'agent', saved_agent)
         replace(developing.assistant, 'show', show_saved)
-        replace(developing.git, 'preflight', lambda _root: Baseline('refs/heads/main', 'a'))
+        replace(developing.git, 'preflight', preflight)
         replace(developing.git, 'ensure_baseline', lambda *_args: None)
         replace(developing.git, 'capture', capture)
         replace(developing.git, 'commit_review', commit)
@@ -125,6 +138,81 @@ class DevelopmentSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.agent_calls, ['development-conversation'])
         self.assertEqual(self.show_calls, ['development-conversation'])
         self.assertEqual(self.commit_calls, 0)
+
+    async def test_building_waits_for_save_and_coalesces_overlapping_taps(self) -> None:
+        self.fake.save.clear()
+        opening = asyncio.create_task(self.session.show_building(self.build))
+        duplicate = asyncio.create_task(self.session.show_building(self.build))
+        try:
+            await asyncio.wait_for(self.fake.started.wait(), timeout=5)
+            await asyncio.wait_for(duplicate, timeout=1)
+            building = self.session.record()
+            self.assertEqual(building.status, 'building')
+            self.assertIsNone(building.assistant_id)
+            await self.session.show_building(building)
+            self.assertEqual(self.show_calls, [])
+            self.assertFalse(opening.done())
+
+            self.fake.save.set()
+            await asyncio.wait_for(opening, timeout=5)
+            self.assertTrue(self.fake.is_responding)
+            self.assertEqual(self.show_calls, ['development-conversation'])
+            self.assertEqual(self.fake.prompts, [f'/developing {self.build.id}'])
+            self.assertEqual(self.new_calls, 1)
+            self.assertEqual(self.session.record().attempt, self.build.attempt + 1)
+        finally:
+            self.fake.save.set()
+            await self.finish()
+
+    async def test_building_reopens_existing_attempt_without_dispatch(self) -> None:
+        review = await self.build_to_review()
+        reloaded = developing.DevelopmentSession(self.store, self.build.id)
+        await reloaded.show_building(review)
+        await reloaded.show_building(self.build)  # A stale Ready card cannot restart it.
+        self.assertEqual(self.show_calls, ['development-conversation'] * 2)
+        self.assertEqual(self.fake.prompts, [f'/developing {self.build.id}'])
+        self.assertEqual(self.session.record().attempt, review.attempt)
+
+    async def test_building_reports_launch_failure_without_opening_chat(self) -> None:
+        self.fake.launch_error = RuntimeError('Launch stopped before saving.')
+        with self.assertRaisesRegex(ValueError, 'Launch stopped before saving'):
+            await asyncio.wait_for(self.session.show_building(self.build), timeout=5)
+        self.assertEqual(self.session.record().status, 'failed')
+        self.assertIsNone(self.session.record().assistant_id)
+        self.assertEqual(self.show_calls, [])
+
+    async def test_building_preflight_failure_leaves_attempt_ready(self) -> None:
+        self.preflight_error = GitError('Checkout is not clean.')
+        with self.assertRaisesRegex(GitError, 'Checkout is not clean'):
+            await asyncio.wait_for(self.session.show_building(self.build), timeout=5)
+        self.assertEqual(self.session.record(), self.build)
+        self.assertEqual(self.new_calls, 0)
+        self.assertEqual(self.fake.prompts, [])
+        self.assertEqual(self.show_calls, [])
+
+    async def test_waiting_building_tap_does_not_open_a_replacement_attempt(self) -> None:
+        current = self.store.claim_build(self.build, 'refs/heads/main', 'a')
+        opening = asyncio.create_task(self.session.show_building(current))
+        await asyncio.sleep(0)
+        failed = self.store.fail_build(current, 'Interrupted.')
+        replacement = self.store.claim_build(failed, 'refs/heads/main', 'a')
+        self.store.attach_build(replacement, 'different-conversation')
+        with self.assertRaisesRegex(ValueError, 'attempt changed'):
+            await asyncio.wait_for(opening, timeout=5)
+        self.assertEqual(self.show_calls, [])
+        self.assertEqual(self.fake.prompts, [])
+
+    async def test_waiting_building_tap_stops_when_build_is_deleted(self) -> None:
+        current = self.store.claim_build(self.build, 'refs/heads/main', 'a')
+        opening = asyncio.create_task(self.session.show_building(current))
+        await asyncio.sleep(0)
+        failed = self.store.fail_build(current, 'Interrupted.')
+        self.store.abandon_build(failed)
+        self.store.delete_task(self.store.get_plan(current.plan_id))
+        with self.assertRaisesRegex(ValueError, 'Build not found'):
+            await asyncio.wait_for(opening, timeout=5)
+        self.assertEqual(self.show_calls, [])
+        self.assertEqual(self.fake.prompts, [])
 
     async def test_revision_and_explicit_approval(self) -> None:
         first = await self.build_to_review()
