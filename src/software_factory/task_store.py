@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
@@ -71,6 +72,13 @@ def _build_record(row: tuple) -> DevelopmentRecord:
         reviewed_tree=row[10], review_revision=row[11], operation_id=row[12], commit_id=row[13],
         owns_checkout=bool(row[14]), review_diff=row[15], review_files=tuple(json.loads(row[16])),
         coordinator_id=row[17], coordination=row[18],
+    )
+
+
+def is_unavailable(error: sqlite3.Error) -> bool:
+    """Whether SQLite may get through later: the file is locked, or can't be opened now."""
+    return getattr(error, 'sqlite_errorcode', 0) & 0xFF in (
+        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_CANTOPEN,
     )
 
 
@@ -166,7 +174,20 @@ class TaskStore:
                            [(plan_id, plan) for plan_id, plan in accepted if plan.strip()])
 
     def _connect(self) -> sqlite3.Connection:
-        db = sqlite3.connect(self.path)
+        try:
+            db = sqlite3.connect(self.path)
+        except sqlite3.OperationalError as error:
+            # SQLite doesn't say why. The file itself isn't opened to find out: closing
+            # it would drop the locks of this process's other connections.
+            try:
+                os.close(os.open(os.devnull, os.O_RDONLY))
+                self.path.parent.stat()
+                reason = '' if os.access(self.path, os.R_OK | os.W_OK) else 'no access to the file'
+            except OSError as problem:
+                reason = problem.strerror or str(problem)
+            if reason:
+                error.args = (f'{error} ({reason})',)
+            raise
         db.execute('PRAGMA foreign_keys = ON')
         return db
 

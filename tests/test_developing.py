@@ -219,6 +219,59 @@ class DevelopmentSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.fake.prompts, [f'/coordinate-build {self.build.id} 1'])
         self.assertEqual(self.session.record(), review)
 
+    async def test_build_goes_on_after_database_could_not_open(self) -> None:
+        # The coordinator's turn ends while its helper works, as after a question to the user.
+        self.fake.joins = False
+        self.fake.release.set()
+        await self.session.start(self.build)
+        task = self.session.task
+        assert task is not None
+        while self.fake.is_responding or not self.fake.running.is_set():
+            await asyncio.sleep(0.01)
+        self.store.path.chmod(0)
+        try:
+            with self.assertRaises(sqlite3.OperationalError) as failure:
+                self.store.get_build(self.build.id)
+            self.assertEqual(failure.exception.sqlite_errorcode, sqlite3.SQLITE_CANTOPEN)
+            self.assertIn('no access to the file', str(failure.exception))
+            await asyncio.sleep(0.6)
+        finally:
+            self.store.path.chmod(0o644)
+        self.store.coordinate(self.build.id, self.build.attempt + 1, 'join')
+        await asyncio.wait_for(task, timeout=5)
+        self.assertEqual(self.session.record().status, 'review')
+
+    async def test_failed_turn_is_saved_once_database_opens(self) -> None:
+        self.store.attach(self.build.plan_id, 'saved-coordinator')
+        self.fake.launch_error = RuntimeError('The turn failed.')
+        self.fake.save.clear()
+        await self.session.start(self.build)
+        task = self.session.task
+        assert task is not None
+        await asyncio.wait_for(self.fake.started.wait(), timeout=5)
+        self.store.path.chmod(0)
+        try:
+            self.fake.save.set()
+            await asyncio.sleep(0.6)
+        finally:
+            self.store.path.chmod(0o644)
+        await asyncio.wait_for(task, timeout=5)
+        self.assertEqual(self.session.record().status, 'failed')
+        self.assertIn('The turn failed.', self.session.record().error or '')
+
+    async def test_building_waits_for_database_then_opens_chat(self) -> None:
+        self.store.attach(self.build.plan_id, 'saved-coordinator')
+        self.store.path.chmod(0)
+        opening = asyncio.create_task(self.session.show_building(self.build))
+        try:
+            await asyncio.sleep(0.6)
+        finally:
+            self.store.path.chmod(0o644)
+        await asyncio.wait_for(opening, timeout=5)
+        self.assertEqual(self.show_calls, ['saved-coordinator'])
+        await self.finish()
+        self.assertEqual(self.session.record().status, 'review')
+
     async def test_raw_coordinator_failure_keeps_saved_chat_and_reports_its_stage(self) -> None:
         self.store.attach(self.build.plan_id, 'saved-coordinator')
         self.fake.launch_error = RuntimeError('unable to open database file')

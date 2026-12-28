@@ -14,19 +14,25 @@ from software_factory.conversation_titles import idea_title as _idea_title
 from software_factory.developing import DevelopmentSession
 from software_factory.development_ui import development_card
 from software_factory.planning import PlanningSession
-from software_factory.task_store import DevelopmentRecord, TaskRecord, TaskStore
+from software_factory.task_store import DevelopmentRecord, TaskRecord, TaskStore, is_unavailable
 from software_factory.views.production_card import Step, Task, add_production_card_button
 
 
 async def _poll(callback: weakref.ReferenceType[Callable[[], None]]) -> None:
     # The mounted view owns the callback, not this background task.
+    reported = False
     while (refresh := callback()) is not None:
         try:
             refresh()
+            reported = False
         except sqlite3.OperationalError as error:
-            if 'locked' not in str(error):
+            if not is_unavailable(error):
                 alert(error)
                 return
+            # Goes on, or the cards would stay as they are once it opens again.
+            if not reported and 'locked' not in str(error):
+                reported = True
+                alert(error)
         del refresh
         await asyncio.sleep(0.5)
 

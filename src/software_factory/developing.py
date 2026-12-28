@@ -5,6 +5,7 @@ import threading
 import uuid
 from collections.abc import Callable, Coroutine
 from concurrent.futures import Future
+from math import inf
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
@@ -13,10 +14,12 @@ import pyprompt.assistant as assistant
 
 import software_factory.development_git as git
 from software_factory.conversation_titles import idea_title
-from software_factory.task_store import DevelopmentRecord, TaskStore
+from software_factory.task_store import DevelopmentRecord, TaskStore, is_unavailable
 
 
 T = TypeVar('T')
+# How long a tap waits for the database, in seconds, before it says what's wrong.
+_TAP_PATIENCE = 3.0
 
 
 class _Lease(Protocol):
@@ -106,6 +109,19 @@ class DevelopmentSession:
     def record(self) -> DevelopmentRecord:
         return self.store.get_build(self.build_id)
 
+    @staticmethod
+    async def _stored(call: Callable[[], T], seconds: float = inf) -> T:
+        """Calls the store again while SQLite can't open it: a build goes on for longer than that."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + seconds
+        while True:
+            try:
+                return call()
+            except sqlite3.OperationalError as error:
+                if not is_unavailable(error) or loop.time() >= deadline:
+                    raise
+            await asyncio.sleep(0.25)
+
     def _lease(self, *, restoring: bool = False) -> _Lease | None:
         lease = (_try_mobile_lease(self.store.path) if _uses_mobile_lease()
                  else _try_sqlite_lease(self.store.path))
@@ -134,7 +150,7 @@ class DevelopmentSession:
         self._presenting = True
         try:
             try:
-                current = self.record()
+                current = await self._stored(self.record, _TAP_PATIENCE)
             except sqlite3.OperationalError as error:
                 code = getattr(error, 'sqlite_errorcode', 0)
                 saved = rendered.conversation_id
@@ -158,7 +174,7 @@ class DevelopmentSession:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 30
         while True:
-            current = self.record()
+            current = await self._stored(self.record, deadline - loop.time())
             if current.attempt != attempt:
                 raise ValueError('The build attempt changed. Tap Building again to reopen it.')
             if current.conversation_id:
@@ -234,8 +250,10 @@ class DevelopmentSession:
                         raise ValueError('The linked coordinator conversation is unavailable. Reopen it and try again.') from None
             if parent and parent.is_responding:
                 raise ValueError('The planning assistant is busy. Wait for it to finish, then tap Building or retry.')
-            current = self.store.claim_build(record, branch, head, coordinated=True,
-                                             coordinator_id=parent.conversation_id if parent else None)
+            coordinator_id = parent.conversation_id if parent else None
+            current = await self._stored(lambda: self.store.claim_build(
+                record, branch, head, coordinated=True, coordinator_id=coordinator_id,
+            ), _TAP_PATIENCE)
             try:
                 if parent is None:
                     parent = await assistant.new(title=plan.conversation_title or idea_title(plan.idea_markdown))
@@ -265,9 +283,9 @@ class DevelopmentSession:
             if not record.coordinator_id:
                 while not agent.conversation_id and not reply.done():
                     await asyncio.sleep(0.1)
-                if agent.conversation_id:
+                if conversation_id := agent.conversation_id:
                     problem = 'Could not save the coordinator link in the Factory database'
-                    self.store.attach_coordinator(record, agent.conversation_id)
+                    await self._stored(lambda: self.store.attach_coordinator(record, conversation_id))
                     problem = 'Could not complete the coordinator turn'
             await reply
             if not agent.conversation_id:
@@ -278,31 +296,31 @@ class DevelopmentSession:
             if reply is not None:
                 reply.cancel()
                 await asyncio.gather(reply, return_exceptions=True)
-            self._fail_turn(record, 'Build was interrupted. Existing edits were left in place.')
+            await self._fail_turn(record, 'Build was interrupted. Existing edits were left in place.')
             raise
         except Exception as error:
             if reply is not None and not reply.done():
                 reply.cancel()
                 await asyncio.gather(reply, return_exceptions=True)
-            self._fail_turn(record, f'{problem}: {str(error) or type(error).__name__}')
+            await self._fail_turn(record, f'{problem}: {str(error) or type(error).__name__}')
 
     @staticmethod
     def _unknown_helper(record: DevelopmentRecord) -> str:
         return (f'Helper exit is unverified. In the coordinator conversation, ask it to verify or stop '
                 f'the previous helper for build {record.id}, attempt {record.attempt}. The checkout stays reserved.')
 
-    def _fail_turn(self, record: DevelopmentRecord, error: str) -> None:
-        current = self.record()
+    async def _fail_turn(self, record: DevelopmentRecord, error: str) -> None:
+        current = await self._stored(self.record)
         if current.status == 'building' and current.attempt == record.attempt:
             if current.coordination == 'running':
                 error += '\n' + self._unknown_helper(current)
-            self.store.fail_build(current, error)
+            await self._stored(lambda: self.store.fail_build(current, error))
 
     async def _settle(self, record: DevelopmentRecord) -> None:
         # A parent turn can end with a product question while the helper is
         # still unverified. Follow the durable marker across subsequent turns.
         while True:
-            current = self.record()
+            current = await self._stored(self.record)
             if current.status != 'building' or current.attempt != record.attempt:
                 return
             if current.coordination != 'running':
@@ -311,7 +329,7 @@ class DevelopmentSession:
             await asyncio.sleep(0.25)
 
     async def _publish(self, record: DevelopmentRecord) -> None:
-        current = self.record()
+        current = await self._stored(self.record)
         if current.status != 'building' or current.attempt != record.attempt:
             return
         if current.coordination not in (None, 'joined'):
@@ -322,7 +340,9 @@ class DevelopmentSession:
             raise ValueError('The assistant finished without a build report. Resume the build to try again.')
         branch, head = self._baseline(current)
         candidate = await _worker(lambda: git.capture(self.root, branch, head))
-        self.store.review_build(current, candidate.tree, candidate.diff, candidate.files)
+        await self._stored(lambda: self.store.review_build(
+            current, candidate.tree, candidate.diff, candidate.files,
+        ))
 
     async def _reattach(self, record: DevelopmentRecord, agent: Agent) -> None:
         try:
@@ -330,7 +350,7 @@ class DevelopmentSession:
                 await asyncio.sleep(0.5)
             await self._settle(record)
         except Exception as error:
-            self._fail_turn(record, str(error) or type(error).__name__)
+            await self._fail_turn(record, str(error) or type(error).__name__)
 
     async def restore(self) -> str | None:
         if self.record().status not in ('building', 'committing'):
@@ -349,7 +369,7 @@ class DevelopmentSession:
                 try:
                     await self.open()
                 except Exception as error:
-                    self._fail_turn(record, f'Could not reopen the development conversation: {error}')
+                    await self._fail_turn(record, f'Could not reopen the development conversation: {error}')
                     return None
                 if self.agent and (self.agent.is_responding or record.coordination in ('running', 'joined')):
                     # A saved parent can also be idle between questions and answers,
@@ -357,7 +377,7 @@ class DevelopmentSession:
                     self._spawn(self._reattach(record, self.agent), lease)
                     handed_off = True
                 else:
-                    self._fail_turn(record, 'No active build turn was found. Resume manually; existing edits were left in place.')
+                    await self._fail_turn(record, 'No active build turn was found. Resume manually; existing edits were left in place.')
         finally:
             if not handed_off:
                 lease.close()
