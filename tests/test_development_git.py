@@ -1,8 +1,9 @@
 """Exact approval tests; all Git writes occur only in temporary repositories."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -182,6 +183,20 @@ class NativeGitTests(GitReviewCases, unittest.TestCase):
         self.assertEqual(str(tip.tree_id), tree)
         self.assertEqual([str(parent) for parent in tip.parent_ids], [self.baseline.head])
         self.assertIn('Development-Approval: op123', tip.message)
+
+    def test_factory_sqlite_writes_do_not_change_the_review_tree(self) -> None:
+        # Use the real factory ignore rules in this temporary checkout.
+        ignores = Path(__file__).resolve().parents[1] / '.gitignore'
+        (self.root / '.git' / 'info' / 'exclude').write_text(ignores.read_text())
+        candidate = self.changes()
+        for name in ('factory.sqlite', 'factory.sqlite-operations', 'factory.sqlite3'):
+            with closing(sqlite3.connect(self.root / name)) as db:
+                db.execute('CREATE TABLE probe (value INTEGER)')
+                db.execute('INSERT INTO probe VALUES (1)')
+                self.assertTrue((self.root / (name + '-journal')).is_file())
+                self.assertEqual(self.capture(), candidate)
+                db.commit()
+            self.assertEqual(self.capture(), candidate)
 
     def test_unsupported_hook_fails_before_ref_or_index_update(self) -> None:
         original_index = self.index.read_bytes()

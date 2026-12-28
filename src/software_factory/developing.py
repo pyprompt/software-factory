@@ -1,11 +1,12 @@
 import asyncio
 import sqlite3
+import sys
 import threading
 import uuid
 from collections.abc import Callable, Coroutine
 from concurrent.futures import Future
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 
 from agents import Agent
 import pyprompt.assistant as assistant
@@ -16,6 +17,54 @@ from software_factory.task_store import DevelopmentRecord, TaskStore
 
 
 T = TypeVar('T')
+
+
+class _Lease(Protocol):
+    def close(self) -> None: ...
+
+
+def _uses_mobile_lease() -> bool:
+    # CPython reports 'ios' on both iPhone and iPad.
+    return sys.platform == 'ios'
+
+
+class _MobileLease:
+    def __init__(self, path: Path) -> None:
+        self._path = path
+
+    def close(self) -> None:
+        with _mobile_lock:
+            if _mobile_leases.get(self._path) is self:
+                del _mobile_leases[self._path]
+
+
+# This module is shared by all Factory windows and entry-point runs.
+_mobile_lock = threading.Lock()
+_mobile_leases: dict[Path, _MobileLease] = {}
+
+
+def _try_mobile_lease(path: Path) -> _MobileLease | None:
+    path = path.resolve()
+    with _mobile_lock:
+        if path in _mobile_leases:
+            return None
+        lease = _MobileLease(path)
+        _mobile_leases[path] = lease
+        return lease
+
+
+def _try_sqlite_lease(path: Path) -> sqlite3.Connection | None:
+    # Preserve the nonblocking cross-process lease outside iOS, separate
+    # from the database that the builder writes progress to.
+    db = sqlite3.connect(f'{path}-operations', timeout=0)
+    try:
+        db.execute('BEGIN IMMEDIATE')
+    except BaseException as error:
+        db.close()
+        if isinstance(error, sqlite3.OperationalError) and 'locked' in str(error):
+            return None
+        raise
+    return db
 
 
 async def _worker(call: Callable[[], T]) -> T:
@@ -57,20 +106,12 @@ class DevelopmentSession:
     def record(self) -> DevelopmentRecord:
         return self.store.get_build(self.build_id)
 
-    def _lease(self, *, restoring: bool = False) -> sqlite3.Connection | None:
-        # A separate DB gives us a crash-released, nonblocking operation lease
-        # without holding a lock on the database the builder needs to report to.
-        db = sqlite3.connect(f'{self.store.path}-operations', timeout=0)
-        try:
-            db.execute('BEGIN IMMEDIATE')
-        except sqlite3.OperationalError as error:
-            db.close()
-            if 'locked' not in str(error):
-                raise
-            if restoring:
-                return None
-            raise ValueError('A development operation is already running. Please wait.') from None
-        return db
+    def _lease(self, *, restoring: bool = False) -> _Lease | None:
+        lease = (_try_mobile_lease(self.store.path) if _uses_mobile_lease()
+                 else _try_sqlite_lease(self.store.path))
+        if lease is None and not restoring:
+            raise ValueError('A development operation is already running. Please wait.')
+        return lease
 
     async def open(self) -> None:
         """Only attach to the saved conversation; never show it or dispatch work."""
@@ -92,10 +133,23 @@ class DevelopmentSession:
             return
         self._presenting = True
         try:
-            current = self.record()
+            try:
+                current = self.record()
+            except sqlite3.OperationalError as error:
+                code = getattr(error, 'sqlite_errorcode', 0)
+                saved = rendered.conversation_id
+                if (code & 0xFF) != sqlite3.SQLITE_CANTOPEN or not saved:
+                    raise
+                # The card already knows the saved route. Opening it does not
+                # need a factory write or permission to start any work.
+                await assistant.show(saved)
+                return
             if rendered.status == current.status == 'ready':
                 current = await self.start(rendered)
-            await self._show_attempt(current.attempt)
+            if current.conversation_id:
+                await assistant.show(current.conversation_id)
+            else:
+                await self._show_attempt(current.attempt)
         finally:
             self._presenting = False
 
@@ -122,8 +176,12 @@ class DevelopmentSession:
             raise ValueError('The reserved checkout baseline is missing. No Git changes were made.')
         return record.branch, record.baseline
 
-    def _spawn(self, work: Coroutine[Any, Any, None], lease: sqlite3.Connection) -> None:
-        task = asyncio.create_task(work)
+    def _spawn(self, work: Coroutine[Any, Any, None], lease: _Lease) -> None:
+        try:
+            task = asyncio.create_task(work)
+        except BaseException:
+            work.close()
+            raise
         self.task = task
 
         def finished(done: asyncio.Task[None]) -> None:
@@ -201,16 +259,20 @@ class DevelopmentSession:
 
     async def _respond(self, record: DevelopmentRecord, agent: Agent, prompt: str) -> None:
         reply: asyncio.Future[Any] | None = None
+        problem = 'Could not complete the coordinator turn'
         try:
             reply = asyncio.ensure_future(agent.respond(prompt))
             if not record.coordinator_id:
                 while not agent.conversation_id and not reply.done():
                     await asyncio.sleep(0.1)
                 if agent.conversation_id:
+                    problem = 'Could not save the coordinator link in the Factory database'
                     self.store.attach_coordinator(record, agent.conversation_id)
+                    problem = 'Could not complete the coordinator turn'
             await reply
             if not agent.conversation_id:
                 raise RuntimeError('The coordinator conversation could not be saved.')
+            problem = 'Could not prepare the build review'
             await self._settle(record)
         except asyncio.CancelledError:
             if reply is not None:
@@ -222,7 +284,7 @@ class DevelopmentSession:
             if reply is not None and not reply.done():
                 reply.cancel()
                 await asyncio.gather(reply, return_exceptions=True)
-            self._fail_turn(record, str(error) or type(error).__name__)
+            self._fail_turn(record, f'{problem}: {str(error) or type(error).__name__}')
 
     @staticmethod
     def _unknown_helper(record: DevelopmentRecord) -> str:
@@ -323,7 +385,12 @@ class DevelopmentSession:
                     self.root, branch, head, tree, operation_id, message,
                 ))
             except git.StaleReview as error:
-                self.store.reject_approval(current, str(error), stale=True)
+                self.store.reject_approval(
+                    current,
+                    f'{error}\nOpen the status message on the build card and choose Resume Build. '
+                    'Review the new diff before approving.',
+                    stale=True,
+                )
             except git.UncertainCommit as error:
                 self.store.block_approval(current, str(error))
             except git.GitError as error:

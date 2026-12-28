@@ -1,13 +1,27 @@
 import asyncio
+import sqlite3
 import tempfile
+import threading
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine, Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
-from types import ModuleType
+from types import CoroutineType, ModuleType
+from typing import Any
 
 import software_factory.developing as developing
 from software_factory.development_git import Baseline, Candidate, GitError, StaleReview, UncertainCommit
 from software_factory.task_store import DevelopmentRecord, TaskStore
+
+
+@contextmanager
+def patched(target: object, name: str, replacement: object) -> Iterator[None]:
+    previous = getattr(target, name)
+    setattr(target, name, replacement)
+    try:
+        yield
+    finally:
+        setattr(target, name, previous)
 
 
 class FakeBuilder:
@@ -24,6 +38,7 @@ class FakeBuilder:
         self.save.set()
         self.release = asyncio.Event()
         self.started = asyncio.Event()
+        self.running = asyncio.Event()
 
     async def respond(self, prompt: str) -> None:
         self.prompts.append(prompt)
@@ -40,6 +55,7 @@ class FakeBuilder:
             await asyncio.sleep(0.01)
             record = self.store.get_build(self.build_id)
         self.store.coordinate(record.id, record.attempt, 'begin')
+        self.running.set()
         await self.release.wait()
         if self.reports:
             self.store.report_build(self.build_id, record.attempt, 'Summary and checks')
@@ -187,6 +203,36 @@ class DevelopmentSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.show_calls, ['coordinator-conversation'] * 2)
         self.assertEqual(self.fake.prompts, [f'/coordinate-build {self.build.id} 1'])
         self.assertEqual(self.session.record().attempt, review.attempt)
+
+    async def test_saved_chat_reopens_when_factory_database_cannot_open(self) -> None:
+        review = await self.build_to_review()
+        original = self.store.path
+        self.store.path = original.parent / 'missing-directory' / original.name
+        try:
+            await self.session.show_building(review)
+            with self.assertRaises(sqlite3.OperationalError) as failure:
+                await self.session.show_building(self.build)
+            self.assertEqual(failure.exception.sqlite_errorcode, sqlite3.SQLITE_CANTOPEN)
+        finally:
+            self.store.path = original
+        self.assertEqual(self.show_calls, ['coordinator-conversation'])
+        self.assertEqual(self.fake.prompts, [f'/coordinate-build {self.build.id} 1'])
+        self.assertEqual(self.session.record(), review)
+
+    async def test_raw_coordinator_failure_keeps_saved_chat_and_reports_its_stage(self) -> None:
+        self.store.attach(self.build.plan_id, 'saved-coordinator')
+        self.fake.launch_error = RuntimeError('unable to open database file')
+        await self.session.start(self.build)
+        await self.finish()
+        failed = self.session.record()
+        self.assertEqual(failed.status, 'failed')
+        self.assertEqual(failed.coordinator_id, 'saved-coordinator')
+        self.assertEqual(failed.coordination, 'waiting')
+        self.assertTrue(failed.owns_checkout)
+        self.assertIn('Could not complete the coordinator turn: unable to open database file', failed.error or '')
+        await self.session.show_building(failed)
+        self.assertEqual(self.show_calls, ['saved-coordinator'])
+        self.assertEqual(self.fake.prompts, [f'/coordinate-build {self.build.id} 1'])
 
     async def test_building_reports_launch_failure_without_opening_chat(self) -> None:
         self.fake.launch_error = RuntimeError('Launch stopped before saving.')
@@ -372,8 +418,16 @@ class DevelopmentSessionTests(unittest.IsolatedAsyncioTestCase):
         first = await self.build_to_review()
         self.commit_error = StaleReview('Worktree changed.')
         await self.session.approve(first)
-        self.assertEqual(self.session.record().status, 'failed')
-        await self.session.start(self.session.record())
+        failed = self.session.record()
+        self.assertEqual(failed.status, 'failed')
+        self.assertTrue(failed.owns_checkout)
+        self.assertIsNone(failed.reviewed_tree)
+        self.assertIsNone(failed.commit_id)
+        self.assertIn('Resume Build', failed.error or '')
+        with self.assertRaises(ValueError):
+            await self.session.approve(first)
+        self.assertEqual(self.commit_calls, 1)
+        await self.session.start(failed)
         await self.finish()
         self.commit_error = UncertainCommit('Interrupted after ref update.')
         await self.session.approve(self.session.record())
@@ -382,3 +436,198 @@ class DevelopmentSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.session.record().status, 'committed')
         self.assertEqual(self.commit_calls, 2)
         self.assertEqual(self.recover_calls, 1)
+
+    def force_mobile_lease(self, mobile: bool = True) -> None:
+        self.enterContext(patched(developing, '_uses_mobile_lease', lambda: mobile))
+
+    def assert_database_writable(self, path: Path) -> None:
+        with closing(sqlite3.connect(path, timeout=0)) as writer, writer:
+            writer.execute('CREATE TABLE lease_probe (value INTEGER)')
+            writer.execute('INSERT INTO lease_probe VALUES (42)')
+        with closing(sqlite3.connect(path, timeout=0)) as reader:
+            self.assertEqual(reader.execute('SELECT value FROM lease_probe').fetchall(), [(42,)])
+
+    async def test_mobile_live_build_leaves_databases_writable_and_blocks_other_windows(self) -> None:
+        self.force_mobile_lease()
+        operations = Path(f'{self.store.path}-operations')
+        with closing(sqlite3.connect(operations)):
+            pass  # An operations database left behind by a previous version.
+        idea = self.store.add_idea('# Another idea')
+        self.store.update_plan(idea.plan_id, '# Another accepted plan')
+        self.store.accept(self.store.get_plan(idea.plan_id))
+        alias = self.store.path.with_name('alias.sqlite')
+        alias.symlink_to(self.store.path)
+        reopened_store = TaskStore(alias)
+        reopened = developing.DevelopmentSession(reopened_store, self.build.id)
+        other_build = next(b for b in reopened_store.load_developments() if b.id != self.build.id)
+        competing = developing.DevelopmentSession(reopened_store, other_build.id)
+        independent = developing.DevelopmentSession(TaskStore(self.store.path.with_name('second.sqlite')), 1)
+
+        await self.session.start(self.build)
+        try:
+            await asyncio.wait_for(self.fake.running.wait(), timeout=5)
+            self.assert_database_writable(self.store.path)
+            self.assert_database_writable(operations)
+            self.assert_database_writable(independent.store.path)
+            live = self.session.record()
+            self.assertIsNone(await reopened.restore())
+            self.assertIsNone(reopened.task)
+            self.assertEqual(reopened.record(), live)
+            self.assertEqual(self.agent_calls, [])
+            await reopened.show_building(live)
+            self.assertEqual(self.show_calls, ['coordinator-conversation'])
+            for session, record in ((reopened, self.build), (competing, other_build)):
+                with self.assertRaisesRegex(ValueError, 'development operation is already running'):
+                    await session.start(record)
+            independent_lease = independent._lease()
+            assert independent_lease is not None
+            independent_lease.close()
+            self.assertEqual(self.fake.prompts, [f'/coordinate-build {self.build.id} 1'])
+        finally:
+            await self.finish()
+
+        self.assertEqual(await reopened.approve(reopened.record()), 'c')
+        self.assertEqual(reopened.record().status, 'committed')
+
+    async def test_desktop_live_build_locks_only_the_operations_database(self) -> None:
+        self.force_mobile_lease(False)
+        operations = Path(f'{self.store.path}-operations')
+        await self.session.start(self.build)
+        try:
+            await asyncio.wait_for(self.fake.running.wait(), timeout=5)
+            self.assert_database_writable(self.store.path)
+            with closing(sqlite3.connect(operations, timeout=0)) as writer:
+                with self.assertRaisesRegex(sqlite3.OperationalError, 'locked'):
+                    writer.execute('BEGIN IMMEDIATE')
+        finally:
+            await self.finish()
+        with closing(sqlite3.connect(operations, timeout=0)) as writer:
+            writer.execute('BEGIN IMMEDIATE')
+        self.assert_database_writable(operations)
+
+    async def test_desktop_propagates_unexpected_sqlite_errors(self) -> None:
+        self.force_mobile_lease(False)
+        Path(f'{self.store.path}-operations').mkdir()
+        with self.assertRaises(sqlite3.OperationalError):
+            self.session._lease(restoring=True)
+
+    async def test_mobile_release_is_idempotent_and_does_not_remove_a_new_owner(self) -> None:
+        self.force_mobile_lease()
+        first = self.session._lease()
+        assert first is not None
+        first.close()
+        second = self.session._lease()
+        assert second is not None
+        try:
+            first.close()
+            self.assertIsNone(self.session._lease(restoring=True))
+        finally:
+            second.close()
+        self.assertFalse(Path(f'{self.store.path}-operations').exists())
+
+    async def test_mobile_lease_releases_after_preflight_and_scheduling_failures(self) -> None:
+        self.force_mobile_lease()
+        self.preflight_error = GitError('Checkout is not clean.')
+        with self.assertRaises(GitError):
+            await self.session.start(self.build)
+        self.assertEqual(self.session.record(), self.build)
+        self.preflight_error = None
+
+        rejected: list[Coroutine[Any, Any, None]] = []
+
+        def fail_schedule(work: Coroutine[Any, Any, None]) -> None:
+            rejected.append(work)
+            raise RuntimeError('Cannot schedule task')
+
+        with patched(asyncio, 'create_task', fail_schedule):
+            with self.assertRaisesRegex(RuntimeError, 'Cannot schedule task'):
+                await self.session.start(self.build)
+        self.assertEqual(len(rejected), 1)
+        assert isinstance(rejected[0], CoroutineType)
+        self.assertIsNone(rejected[0].cr_frame)
+        self.assertIsNone(self.session.task)
+        failed = self.session.record()
+        self.assertEqual(failed.status, 'failed')
+        self.assertEqual(self.fake.prompts, [])
+        await self.session.start(failed)
+        await self.finish()
+        self.assertEqual(self.session.record().status, 'review')
+        self.assertFalse(Path(f'{self.store.path}-operations').exists())
+
+    async def test_mobile_cancellation_keeps_lease_until_git_worker_finishes(self) -> None:
+        self.force_mobile_lease()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def blocked_preflight(_root: Path) -> Baseline:
+            entered.set()
+            if not release.wait(timeout=10):
+                raise RuntimeError('Test did not release Git worker')
+            return Baseline('refs/heads/main', 'a')
+
+        async def wait_for_worker() -> None:
+            while not entered.is_set():
+                await asyncio.sleep(0.01)
+
+        second = developing.DevelopmentSession(TaskStore(self.store.path), self.build.id)
+        with patched(developing.git, 'preflight', blocked_preflight):
+            start = asyncio.create_task(self.session.start(self.build))
+            try:
+                await asyncio.wait_for(wait_for_worker(), timeout=5)
+                start.cancel()
+                await asyncio.sleep(0)  # Let the worker await process cancellation.
+                self.assertFalse(start.done())
+                with self.assertRaisesRegex(ValueError, 'development operation is already running'):
+                    await second.start(self.build)
+            finally:
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(start, timeout=5)
+        self.assertEqual(second.record(), self.build)
+        await second.start(self.build)
+        await self.finish(second)
+        self.assertEqual(second.record().status, 'review')
+
+    async def test_mobile_cancelled_spawn_releases_lease_but_not_helper_safety(self) -> None:
+        self.force_mobile_lease()
+        second = developing.DevelopmentSession(TaskStore(self.store.path), self.build.id)
+        await self.session.start(self.build)
+        task = self.session.task
+        assert task is not None
+        try:
+            await asyncio.wait_for(self.fake.running.wait(), timeout=5)
+        finally:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+        failed = second.record()
+        self.assertEqual(failed.status, 'failed')
+        self.assertTrue(failed.owns_checkout)
+        with self.assertRaisesRegex(ValueError, 'Helper exit is unverified'):
+            await second.start(failed)
+
+    async def test_mobile_fresh_registry_restores_without_dispatch_then_resumes_manually(self) -> None:
+        self.force_mobile_lease()
+        active = self.store.claim_build(self.build, 'refs/heads/main', 'a', coordinated=True,
+                                        coordinator_id='saved-coordinator')
+        changed_file = self.store.path.with_name('existing-edit.txt')
+        changed_file.write_text('keep this edit')
+        fresh_registry: dict[Path, developing._MobileLease] = {}
+        self.enterContext(patched(developing, '_mobile_leases', fresh_registry))
+        relaunched = developing.DevelopmentSession(TaskStore(self.store.path), self.build.id)
+        self.assertIsNone(await relaunched.restore())
+        self.assertIsNone(relaunched.task)
+        self.assertEqual(self.fake.prompts, [])
+        failed = relaunched.record()
+        self.assertEqual(failed.status, 'failed')
+        self.assertEqual(failed.attempt, active.attempt)
+        self.assertTrue(failed.owns_checkout)
+        self.assertEqual((failed.branch, failed.baseline), (active.branch, active.baseline))
+        self.assertEqual(changed_file.read_text(), 'keep this edit')
+
+        await relaunched.start(failed)
+        await self.finish(relaunched)
+        self.assertEqual(relaunched.record().status, 'review')
+        self.assertEqual(len(self.fake.prompts), 1)
+        self.assertIn(f'Resume build attempt {active.attempt + 1}. Preserve existing edits.', self.fake.prompts[0])
+        self.assertEqual(changed_file.read_text(), 'keep this edit')

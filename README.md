@@ -32,8 +32,9 @@ to start one attempt. The planning assistant coordinates in the same conversatio
 and delegates implementation to a native helper. The planner relays questions
 and revision feedback; answer product questions in the planning conversation.
 Later **Building** taps reopen the coordinator without sending another message.
-If a legacy plan has no accessible planning chat, the app links a coordinator
-conversation for it and reuses that conversation.
+Look for the conversation with the same name as the card, or use
+**Development Conversation** in the build details. If a legacy plan has no
+accessible planning chat, the app links and reuses a coordinator conversation.
 
 **Review** becomes available only after the current helper reports and the
 coordinator confirms the helper has finished editing. Review the report, file
@@ -50,7 +51,17 @@ operation in progress. Do not edit, stage, switch branches, or run Git writes in
 that checkout during development or review. Those changes could invalidate the
 review, or be included in the proposed commit if made before review capture.
 
-The app leaves edits intact and does not resend turns on launch. If helper exit
+On iPhone and iPad, the app holds an in-memory lease while a development
+operation is running. It is shared across Factory windows for the same database
+and does not open or create `factory.sqlite-operations`. SQLite writes to
+`factory.sqlite` still use short transactions. On Mac and other platforms, the
+app keeps the existing nonblocking SQLite lease in `factory.sqlite-operations`
+to prevent overlapping operations across processes.
+
+The busy lease is separate from the saved checkout reservation. Fully quitting
+PyPrompt on iPhone or iPad clears the lease, not the checkout reservation, and
+does not prove that a helper stopped. The app leaves edits intact and does not
+resend turns on launch. If helper exit
 is unverified, open **Building** and ask the coordinator to verify or stop that
 helper. **Resume Build** and **Abandon Build** stay blocked until it confirms
 that the helper has stopped. If the helper cannot be verified, the card and
