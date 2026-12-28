@@ -107,8 +107,7 @@ def build_factory_view(store: TaskStore) -> View:
     sessions: dict[int, PlanningSession] = {}
     build_sessions: dict[int, DevelopmentSession] = {}
     records: list[tuple[TaskRecord, DevelopmentRecord | None]] = []
-    watcher = sqlite3.connect(store.path, check_same_thread=False, timeout=0.2)
-    version = -1
+    version: tuple[int, int] | None = None
     builds_restored = False
 
     def delete(record: TaskRecord) -> None:
@@ -175,7 +174,10 @@ def build_factory_view(store: TaskStore) -> View:
 
     def refresh() -> None:
         nonlocal version, records
-        current = watcher.execute('PRAGMA data_version').fetchone()[0]
+        # Every commit writes the file. A connection to watch it with would stay open
+        # after each import: PyPrompt imports the project again for every run.
+        file = store.path.stat()
+        current = file.st_mtime_ns, file.st_size
         if version == current:
             return
         builds = {record.plan_id: record for record in store.load_developments()}
